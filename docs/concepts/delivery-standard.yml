@@ -27,6 +27,9 @@ properties:
     known to use the standard, so the organization's own need decides each
     choice unless the choice makes outside adoption impossible. What an
     outside adopter lacks is recorded as issues in the Intentional repository.
+    Repository owners and the writers they authorize control their own setup.
+    Wyrd protects the services, Apps, workflows, and templates it operates
+    and the release state they hold.
   release-model: >-
     The committed description of what a repository releases: its release
     units, their versions, and their tags. Intentional computes versions from
@@ -95,8 +98,10 @@ properties:
     revalidation before publication, provenance verified on read-back, and a
     durable evidence file on the release record are defaults at Trusted and
     Custodial. A clean-consumer install runs after publication at Trusted and
-    before and after publication at Custodial. A smoke workflow that proves
-    the release authority without changing anything is a default at Custodial.
+    before and after publication at Custodial. It uses the source and artifact
+    access available to the consumer, including only that consumer's
+    credentials. A smoke workflow that proves the release authority without
+    changing anything is a default at Custodial.
     Assurance applies to every release, including the first, and does not vary
     with maturity.
   ceremony: >-
@@ -108,6 +113,10 @@ properties:
     rotated secret. A tier's ceremony applies at the Stable rung. Below
     Stable, every tier carries Standard's ceremony. Maturity relaxes ceremony
     and never assurance.
+    The GitHub check for a person starting or approving a release or deploy
+    uses the recorded actor type `User`. GitHub identifies the account.
+    Whether its owner or automation used its token is an accepted limit
+    of the check.
   deviation: >-
     An assurance or ceremony control set below the default that applies at the
     repository's current rung, recorded in the applied record with a reason.
@@ -158,6 +167,10 @@ properties:
     creates and changes cloud resources and holds no secret value. A scheduled
     Terraform plan reports any difference between the declared resources and
     what the cloud holds.
+    A Wyrd app declares the resources it alone owns in Terraform in its own
+    repository. Shared delivery identities, vaults, roles, environment outputs
+    and account-wide services are declared in the infrastructure repository.
+    The app reads those outputs as inputs to its own declaration.
   repository-settings: >-
     The GitHub configuration of a repository and the organization: rulesets,
     environments with their protection rules and variables, and the trusted
