@@ -5,6 +5,7 @@
     ":maintainLockFilesWeekly"
   ],
   "automerge": false,
+  "rebaseWhen": "behind-base-branch",
   "prConcurrentLimit": 3,
   "prHourlyLimit": 2,
   "internalChecksFilter": "strict",
