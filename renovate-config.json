@@ -13,9 +13,6 @@
   "internalChecksFilter": "strict",
   "minimumReleaseAge": "3 days",
   "minimumReleaseAgeBehaviour": "timestamp-optional",
-  "lockFileMaintenance": {
-    "minimumReleaseAge": null
-  },
   "packageRules": [
     {
       "description": "Keep releases with missing timestamps on hold in npm, which supplies publication dates.",
@@ -56,10 +53,10 @@
       "schedule": ["* * * * 1"]
     },
     {
-      "description": "Batch remaining ungrouped patch updates by datasource each Monday.",
-      "matchUpdateTypes": ["patch"],
+      "description": "Batch remaining ungrouped patch and digest updates by datasource each Monday.",
+      "matchUpdateTypes": ["patch", "digest"],
       "matchJsonata": ["$not(groupName)"],
-      "groupName": "{{datasource}} patch updates",
+      "groupName": "{{datasource}} patch and digest updates",
       "schedule": ["* * * * 1"]
     }
   ]
