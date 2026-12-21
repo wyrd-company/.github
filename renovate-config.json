@@ -2,19 +2,65 @@
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
   "extends": [
     "config:recommended",
-    ":maintainLockFilesWeekly"
+    ":maintainLockFilesWeekly",
+    "helpers:pinGitHubActionDigests",
+    "docker:pinDigests"
   ],
   "automerge": false,
   "rebaseWhen": "behind-base-branch",
   "prConcurrentLimit": 3,
   "prHourlyLimit": 2,
   "internalChecksFilter": "strict",
+  "minimumReleaseAge": "3 days",
+  "minimumReleaseAgeBehaviour": "timestamp-optional",
+  "lockFileMaintenance": {
+    "minimumReleaseAge": null
+  },
   "packageRules": [
     {
-      "description": "Match pnpm minimumReleaseAge so that pnpm can install each update.",
+      "description": "Keep releases with missing timestamps on hold in npm, which supplies publication dates.",
       "matchDatasources": ["npm"],
-      "matchUpdateTypes": ["major", "minor", "patch", "pin", "digest"],
-      "minimumReleaseAge": "1 day"
+      "minimumReleaseAgeBehaviour": "timestamp-required"
+    },
+    {
+      "description": "Pin devcontainer images, which docker:pinDigests excludes along with features.",
+      "matchManagers": ["devcontainer"],
+      "matchDatasources": ["docker"],
+      "matchDepTypes": ["image"],
+      "pinDigests": true
+    },
+    {
+      "description": "Give eligible major upgrades first claim on available slots for ordinary updates.",
+      "matchUpdateTypes": ["major"],
+      "prPriority": 10
+    },
+    {
+      "description": "Batch ungrouped JavaScript linter and type definition minor updates with their patches.",
+      "matchDatasources": ["npm"],
+      "matchPackageNames": [
+        "@types/*",
+        "eslint",
+        "eslint-*",
+        "@eslint/*",
+        "@typescript-eslint/*",
+        "@stylistic/*",
+        "stylelint",
+        "stylelint-*",
+        "@biomejs/biome",
+        "oxlint",
+        "oxlint-*"
+      ],
+      "matchUpdateTypes": ["minor", "patch"],
+      "matchJsonata": ["$not(groupName)"],
+      "groupName": "JavaScript linters and types",
+      "schedule": ["* * * * 1"]
+    },
+    {
+      "description": "Batch remaining ungrouped patch updates by datasource each Monday.",
+      "matchUpdateTypes": ["patch"],
+      "matchJsonata": ["$not(groupName)"],
+      "groupName": "{{datasource}} patch updates",
+      "schedule": ["* * * * 1"]
     }
   ]
 }
