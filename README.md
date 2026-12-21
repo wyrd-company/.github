@@ -1,6 +1,5 @@
 # Wyrd Company
 
-
 ## Renovate
 
 This repository defines the independent Renovate preset for the wyrd-company owner.
@@ -12,4 +11,10 @@ Repositories under this owner can extend it with:
 }
 ```
 
-Renovate keeps supported managers enabled by auto-discovery. It opens separate major update pull requests, limits open and hourly pull requests, and does not merge updates automatically. When the base branch moves, it rebases its open pull requests, so each can be merged fast-forward after review. Lock files are maintained weekly. Renovate waits until an npm package version is one day old before it creates a branch or pull request for it, so that pnpm can install it. Lock file maintenance is not held.
+Renovate discovers supported dependency files automatically. Per repository, it opens up to three update PRs at a time and up to two per hour. Vulnerability-alert PRs have a separate allowance. Eligible major upgrades get first claim on the next available slot for other updates and keep their own PRs. Renovate rebases open PRs when the base branch moves and leaves merging to reviewers.
+
+The preset waits three days after publication for releases across datasources that report a timestamp. npm updates require a timestamp, as do all Gelato dependency releases under its existing policy. Other repositories can require timestamps for selected datasources with `minimumReleaseAgeBehaviour: "timestamp-required"` in a package rule. Otherwise, updates without timestamps can proceed. Renovate's vulnerability-alert PRs bypass its cooldown. For an emergency fix that Renovate cannot propose, scope any package-manager exception to the affected dependency and cite the advisory in the PR.
+
+Weekly lockfile maintenance runs on its own schedule. Renovate passes the age limit to npm and Poetry during lockfile refreshes. For pnpm, set `minimumReleaseAge: 4320` in `pnpm-workspace.yaml` for dependency resolution and lockfile refreshes. For uv, set `exclude-newer = "3 days"` under `[tool.uv]` in `pyproject.toml` to check the upload date of each wheel or source archive. Other package managers need their own install-time cooldown support.
+
+Renovate proposes full commit SHA pins for GitHub Actions and reusable workflows, and digest pins for supported container images, including devcontainer base images. On Mondays (UTC by default), Renovate can open a group for otherwise ungrouped minor and patch updates to JavaScript linters and type definitions, plus a group per datasource for remaining ungrouped patches and digest updates. Built-in groups for related dependencies keep their rules. If a repository regroups updates covered by the Monday rules, set an explicit `schedule` on the repository's group so the schedule stays consistent as its members change.
