@@ -20,6 +20,12 @@
       "minimumReleaseAgeBehaviour": "timestamp-required"
     },
     {
+      "description": "Preserve Gelato's existing hold on releases without publication dates.",
+      "matchRepositories": ["wyrd-company/gelato"],
+      "matchDatasources": ["*"],
+      "minimumReleaseAgeBehaviour": "timestamp-required"
+    },
+    {
       "description": "Pin devcontainer images, which docker:pinDigests excludes along with features.",
       "matchManagers": ["devcontainer"],
       "matchDatasources": ["docker"],
