@@ -26,11 +26,34 @@
       "minimumReleaseAgeBehaviour": "timestamp-required"
     },
     {
-      "description": "Propose releases of what we maintain without waiting. Match names, never source URLs: any publisher can claim ours.",
+      "description": "Propose releases of what we maintain without waiting. Match names only we or the named maintainer can publish, never source URLs: any publisher can claim ours.",
       "matchPackageNames": [
         "@wyrd-company/**",
         "@danielmarbach/mnemonic-mcp",
-        "/^(https://)?(ghcr\\.io/|github\\.com/)?(wyrd-company|boblangley|thelangleys)//i"
+        "ghcr.io/{wyrd-company,boblangley,thelangleys}/**",
+        "github.com/{wyrd-company,boblangley,thelangleys}/**",
+        "https://github.com/{wyrd-company,boblangley,thelangleys}/**"
+      ],
+      "minimumReleaseAge": null
+    },
+    {
+      "description": "The same for GitHub lookups, whose names have no host. Elsewhere, as on Docker Hub, a bare owner may be someone else.",
+      "matchDatasources": ["github-tags", "github-releases", "github-release-attachments", "github-digest"],
+      "matchPackageNames": ["{wyrd-company,boblangley,thelangleys}/**"],
+      "minimumReleaseAge": null
+    },
+    {
+      "description": "The same for our crates. crates.io has no owner in the name, so list each one after checking its owners there.",
+      "matchDatasources": ["crate"],
+      "matchPackageNames": [
+        "agent-svgtools",
+        "beholder",
+        "beholder-cli",
+        "intentional-cli",
+        "intentional-core",
+        "tagver",
+        "tagver-cli",
+        "toha"
       ],
       "minimumReleaseAge": null
     },
