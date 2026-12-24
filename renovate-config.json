@@ -26,6 +26,15 @@
       "minimumReleaseAgeBehaviour": "timestamp-required"
     },
     {
+      "description": "Propose releases of what we maintain without waiting. Match names, never source URLs: any publisher can claim ours.",
+      "matchPackageNames": [
+        "@wyrd-company/**",
+        "@danielmarbach/mnemonic-mcp",
+        "/^(https://)?(ghcr\\.io/|github\\.com/)?(wyrd-company|boblangley|thelangleys)//i"
+      ],
+      "minimumReleaseAge": null
+    },
+    {
       "description": "Pin devcontainer images, which docker:pinDigests excludes along with features.",
       "matchManagers": ["devcontainer"],
       "matchDatasources": ["docker"],
