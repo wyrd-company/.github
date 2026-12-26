@@ -1,0 +1,86 @@
+$schema: https://refinery.systems/ontology/technical-design
+relationships:
+  related-to:
+    - terraform-execution
+  references:
+    - delivery-standard
+    - package-wyrd-sidecars-as-one-modular-template
+objective: >-
+  Define Wyrd Company's sidecar Toha template (`templates/wyrd-release/`) in `wyrd-company/.github` that composes cleanly with `wyrd-company/intentional-release`'s public `release-chain` template: covering Wyrd's Terraform runner and state wiring, Homebrew tap formula generation (`wyrd-company/homebrew-tools`), `repo.wyrd.foo` Linux package submission, and `wyrd.foo` / dedicated Astro product-site release hooks without duplicating chain workflows or leaking Wyrd-specific names into `intentional-release`.
+background:
+  current-design: >-
+    `wyrd-company/intentional-release` ships the public `release-chain` Toha template (`gh:wyrd-company/intentional-release#templates/release-chain`), which renders the standalone release chain (`version.yml`, `release.yml`, `promote.yml`, `build.yml`, `smoke.yml`, `deploy-*.yml`, `publish-*.yml`, `announce.yml`, `abandon.yml`). Today each Wyrd repository adopting `release-chain` hand-copies Wyrd-specific wiring: Homebrew formula actions targeting `wyrd-company/homebrew-tools`, `repo.wyrd.foo` URLs, keys, and pinned submit-action SHAs, `publish-wyrd-foo.yml` and `publish-site.yml` release hooks, and ad hoc Terraform setup.
+  problems:
+    - >-
+      Putting Wyrd-specific tap names, package-repository coordinates, Astro docs hooks, or Terraform backend conventions inside `wyrd-company/intentional-release` violates the public/organizational boundary established in `wyrd-company/intentional-release#83`.
+    - >-
+      Hand-copying Wyrd-specific actions and hook workflows into every repository drifts across the fleet whenever `repo.wyrd.foo`, `wyrd.foo`, `homebrew-tools`, or Wyrd's Terraform backend updates.
+    - >-
+      Pinning external Wyrd action SHAs directly inside `release-chain` interview answers embeds those SHAs inside template-rendered workflows that Renovate ignores, forcing a full `release-chain` re-interview to roll out a Wyrd publisher update.
+design-challenges:
+  disjoint-file-ownership: >-
+    Toha tracks every applied template in `.toha.json` under `applications[]` and refuses file collisions between two templates applied to the same repository. The sidecar template owns strictly disjoint files from `release-chain`: `.github/workflows/terraform.yml`, `.github/workflows/publish-wyrd-foo.yml`, `.github/workflows/publish-site.yml`, `.github/actions/wyrd-homebrew-formula/`, `.github/actions/wyrd-submit-linux-packages/`, and `infra/backend.tf`. It renders no file named in `release-chain`'s `chain_workflows` or `.github/actions/intentional-release/`.
+  zero-drift-action-pinning: >-
+    `release-chain` invokes repository-named composite actions (`homebrew_formula_recipe`, `linux_packages_submit_recipe`) and local hook workflows (`hooks`). When `release-chain` points at stable local wrapper paths owned by the Wyrd sidecar (`.github/actions/wyrd-submit-linux-packages`, `.github/actions/wyrd-homebrew-formula`, `.github/workflows/publish-wyrd-foo.yml`), rolling a new pinned SHA of `wyrd-company/repo.wyrd.foo` or `wyrd-company/wyrd.foo` across the entire Wyrd fleet is a single `toha apply ... --update` of `wyrd-release` with zero changes to `release-chain` answers or workflows.
+  no-duplicate-interview-inputs: >-
+    Toha `document` questions read existing files from the target repository. `wyrd-release` reads `.intentional/release-model.json` and, when present, `.github/intentional/plan.json` so release unit IDs, deployment environments, and package names default from what the repository already declares instead of being re-entered by hand.
+  hook-contract-conformance: >-
+    Every workflow rendered by the sidecar conforms to `release-chain`'s `hook-triggers` contract: hook workflows (`publish-wyrd-foo.yml`, `publish-site.yml`) declare `on.workflow_call` with optional `ref` and explicit `secrets` and never declare `push: tags`, `create`, or `release`; `terraform.yml` triggers only on pull requests, default-branch pushes touching `infra/`, `schedule`, and `workflow_dispatch`, so `version.yml` never warns on it.
+proposed-design:
+  high-level-overview: >-
+    `wyrd-company/.github` houses one modular sidecar Toha template at `templates/wyrd-release/` (`gh:wyrd-company/.github#templates/wyrd-release`) using Toha's native `parts: true` mechanism (`--with` / `--without`), as `package-wyrd-sidecars-as-one-modular-template` settles. Its four selectable parts are `terraform`, `homebrew`, `repo-wyrd-foo`, and `docs-hooks`. A Wyrd repository applies `release-chain` for the generic release lifecycle and applies `wyrd-release` with the parts it needs; `.toha.json` records both applications independently and updates each cleanly through Toha. `wyrd-company/.github` also ships a companion `template-defaults` preset document naming Wyrd's standard `release-chain` answers (`homebrew_tap`, `linux_packages_*`, and wrapper paths) so onboarding a repository requires minimal manual entry.
+  composition-contract: |-
+    `release-chain` and `wyrd-release` compose exclusively through stable local file paths, `release-chain`'s public hook/recipe interfaces, and Git custom refs—never by modifying each other's rendered files:
+
+    ```text
+    wyrd-company/intentional-release (#templates/release-chain)
+      owns: .github/workflows/{version,release,promote,build,smoke,deploy-*,publish-*,announce,abandon}.yml
+            .github/actions/intentional-release/**
+            .github/intentional/plan.json
+
+    wyrd-company/.github (#templates/wyrd-release, parts: terraform | homebrew | repo-wyrd-foo | docs-hooks)
+      owns: .github/workflows/terraform.yml                          (part: terraform)
+            infra/backend.tf                                       (part: terraform, optional managed file)
+            .github/actions/wyrd-homebrew-formula/action.yml       (part: homebrew)
+            .github/actions/wyrd-submit-linux-packages/action.yml  (part: repo-wyrd-foo)
+            .github/workflows/publish-wyrd-foo.yml                 (part: docs-hooks)
+            .github/workflows/publish-site.yml                     (part: docs-hooks, optional)
+    ```
+
+    Composition points:
+
+    1. **Terraform <-> `release-chain`:** `terraform.yml` runs plans and applies using Wyrd's backend and credentials (defined in `terraform-execution`), then calls `release-chain`'s generic `.github/actions/intentional-release/infra/record-applied.sh` to update `refs/intentional-release/infra/<environment>` and calls `.github/actions/intentional-release/infra/resume-stalled.sh` to resume any stalled `release.yml` or `promote.yml` run via `rerun-failed-jobs`.
+    2. **Homebrew <-> `release-chain`:** `release-chain` receives `homebrew_tap: wyrd-company/homebrew-tools`, `homebrew_formula: Formula/<name>.rb`, and `homebrew_formula_recipe: ./.github/actions/wyrd-homebrew-formula`. `build.yml` and `rehearse.yml` invoke that sidecar-owned composite action; `publish-homebrew.yml` remains 100% owned by `release-chain`.
+    3. **`repo.wyrd.foo` <-> `release-chain`:** `release-chain` receives `linux_packages_apt_source: https://repo.wyrd.foo/apt stable main`, `linux_packages_apt_key: https://repo.wyrd.foo/pubkey.asc`, `linux_packages_rpm_repository: https://repo.wyrd.foo/wyrd.repo`, `linux_packages_submit_recipe: ./.github/actions/wyrd-submit-linux-packages`, and `linux_packages_secrets: REPO_WYRD_FOO_PUBLISHER_APP_ID,REPO_WYRD_FOO_PUBLISHER_PRIVATE_KEY`. `smoke.yml` (dry run) and `publish-linux-packages.yml` (publish) invoke the sidecar-owned local wrapper, which delegates to `wyrd-company/repo.wyrd.foo/.github/actions/submit-linux-packages@<pinned-sha>`.
+    4. **Docs hooks <-> `release-chain`:** `release-chain`'s `hooks` answer registers `wyrd-foo publish-wyrd-foo.yml <unit> follows=github-release tag-input=ref secrets=WYRD_TOOLS_DOCS_PUBLISHER_APP_ID,WYRD_TOOLS_DOCS_PUBLISHER_PRIVATE_KEY` (and optionally `site publish-site.yml <unit> follows=github-release tag-input=ref secrets=<SITE_APP_CLIENT_ID>,<SITE_APP_PRIVATE_KEY>`). `release.yml` or `promote.yml` calls those sidecar-owned workflows directly.
+  part-terraform: |-
+    Renders `.github/workflows/terraform.yml` and (when `terraform_manage_backend` is true) `infra/backend.tf` with the backend and credential model settled in `terraform-execution`:
+
+    - **Interview inputs:** `infra_path` (default `infra`), `terraform_environments` (defaulting from `.github/intentional/plan.json`'s `environments` when present, else `staging production`), `terraform_version` (defaulting to the template's pinned Terraform version), `terraform_auto_apply_staging` (confirm, default `true`), `terraform_manage_backend` (confirm, default `true`), and `terraform_state_key_prefix` (default `apps/<repo-name>`).
+    - **Triggers:** `pull_request` (filtered to `<infra_path>/**` and `.github/workflows/terraform.yml`), `push` to the default branch (same path filter), weekly `schedule` (drift detection), and `workflow_dispatch` (with `environment` and `action`: `plan` or `apply`).
+    - **Jobs:**
+      - `validate`: `terraform fmt -check` and `terraform validate` with `contents: read` and no credentials.
+      - `plan-<env>`: runs in `environment: terraform-plan` (read-only identity/token) using `terraform plan -detailed-exitcode`. On pull requests, summarizes the plan. On default-branch push, if exit code is `0` (no infrastructure changes for `<env>`), runs `record-applied.sh <env> <infra_path>` and `resume-stalled.sh <env>` so unaffected environments never stall an application release. On schedule, fails when exit code is `2` to report drift.
+      - `apply-<env>`: runs in `environment: terraform-<env>` with read-write credentials (automatically for pre-production environments when `terraform_auto_apply_staging` is `true` and `plan-<env>` returned exit code `2`; human-gated by required reviewers or explicit `workflow_dispatch` for `production`). On success, runs `record-applied.sh <env> <infra_path>` (`contents: write`) and `resume-stalled.sh <env>` (`actions: write`).
+    - **Compatibility without `release-chain`:** If `.github/actions/intentional-release/infra/record-applied.sh` is absent (for example in a repository that adopts `terraform` before `release-chain`), the post-apply recording and resume steps skip cleanly.
+  part-homebrew: |-
+    Renders `.github/actions/wyrd-homebrew-formula/action.yml` (and its generator script) matching `release-chain`'s exact `homebrew_formula_recipe` contract (`inputs: release, version, files-directory, output`, plus optional `npm-directory` when the formula installs an npm package):
+
+    - **Interview inputs:** `homebrew_formula_name` (defaulting to the primary release unit ID), `homebrew_description`, `homebrew_homepage`, `homebrew_license`, `homebrew_source` (`github-release` or `npm`), binary name and archive naming pattern (for `github-release`) or npm package name (for `npm`), and `homebrew_test_command` (default `<binary> --version`).
+    - **Behavior:** Reads `SHA256SUMS` from `files-directory` (or `intentional-release-npm.json` from `npm-directory`), validates expected archives/checksums, and emits a standard Ruby `Formula` class to `output` with `desc`, `homepage`, `license`, `version`, per-OS/arch URLs and SHA-256 digests, `install`, and `test do`.
+    - **Tap wiring:** `after-apply` prints the exact `release-chain` answers (`homebrew_tap: wyrd-company/homebrew-tools`, `homebrew_formula: Formula/<name>.rb`, `homebrew_formula_recipe: ./.github/actions/wyrd-homebrew-formula`) and notes the organization secret (`FORMULAE_PUBLISH_KEY`, or `FORMULAE_PUBLISH_TOKEN` once `wyrd-company/homebrew-tools` adopts PR-only updates per `wyrd-company/.github#34`).
+  part-repo-wyrd-foo: |-
+    Renders `.github/actions/wyrd-submit-linux-packages/action.yml` matching `release-chain`'s exact `linux_packages_submit_recipe` contract (`inputs: version, release, files-directory, consumer-path, dry-run`):
+
+    - **Behavior:** A thin composite wrapper that passes all five inputs verbatim to `wyrd-company/repo.wyrd.foo/.github/actions/submit-linux-packages@<pinned-sha>` (the SHA is held in `templates/wyrd-release/template.yml`'s `data`, updated centrally by Renovate in `wyrd-company/.github`). Because GitHub Actions propagates step-level `env:` (`REPO_WYRD_FOO_PUBLISHER_APP_ID` and `REPO_WYRD_FOO_PUBLISHER_PRIVATE_KEY`, set only on the publish call by `publish-linux-packages.yml` and absent in `smoke.yml`'s dry run) into nested composite actions, the wrapper preserves `release-chain`'s credential isolation unchanged.
+    - **Coordinates:** `after-apply` prints the exact `release-chain` answers for `repo.wyrd.foo` (`linux_packages_apt_source: https://repo.wyrd.foo/apt stable main`, `linux_packages_apt_key: https://repo.wyrd.foo/pubkey.asc`, `linux_packages_rpm_repository: https://repo.wyrd.foo/wyrd.repo`, `linux_packages_submit_recipe: ./.github/actions/wyrd-submit-linux-packages`, `linux_packages_secrets: REPO_WYRD_FOO_PUBLISHER_APP_ID,REPO_WYRD_FOO_PUBLISHER_PRIVATE_KEY`) and reminds the owner to register the product in `wyrd-company/repo.wyrd.foo`'s `config/products.json`.
+  part-docs-hooks: |-
+    Renders Wyrd documentation release hooks conforming to `release-chain`'s `workflow_call` hook contract:
+
+    - **`publish-wyrd-foo.yml` (always rendered by `docs-hooks`):** Declares `on.workflow_call` (optional `ref` string input, optional `dry-run` boolean input, required secrets `WYRD_TOOLS_DOCS_PUBLISHER_APP_ID` and `WYRD_TOOLS_DOCS_PUBLISHER_PRIVATE_KEY`) and `on.workflow_dispatch` (default `dry-run: true`), with zero tag or release triggers. Calls `wyrd-company/wyrd.foo/.github/workflows/publish-docs.yml@<pinned-sha>` with `ref: ${{ inputs.ref || github.ref_name }}` and `feature: false`. Updating `wyrd.foo`'s pinned SHA in `wyrd-release` rolls out across every Wyrd product repo via Toha.
+    - **`publish-site.yml` (optional, when `docs_dedicated_site_repo` is set, such as `wyrd-company/intentional.foo`):** Declares `on.workflow_call` (optional `ref`, optional `dry-run`, site App secrets) and `on.workflow_dispatch`, runs the repository's artifact builder action/script (`docs_site_artifact_recipe`), uploads the artifact, and calls `<docs_dedicated_site_repo>/.github/workflows/publish-release.yml@<pinned-sha>`.
+    - **`after-apply`:** Prints the exact `hooks` line(s) to register in `release-chain` (including `tag-input=ref`, `follows=github-release` when the product publishes a GitHub Release, and the exact secret names).
+  renovate-and-updates: >-
+    `wyrd-company/.github` runs Renovate against `templates/wyrd-release/template.yml`'s `data` block to keep pinned action and reusable-workflow SHAs (`repo.wyrd.foo`, `wyrd.foo`, `actions/checkout`, Terraform CLI) current. In adopting repositories, `.github/workflows/terraform.yml`, `.github/workflows/publish-wyrd-foo.yml`, `.github/workflows/publish-site.yml`, and `.github/actions/wyrd-*/` are updated via `toha apply gh:wyrd-company/.github#templates/wyrd-release . --update` (and automated by future Toha update orchestration) rather than by per-repo Renovate PRs fighting over template-managed files.
+  verification-and-testing: >-
+    `wyrd-company/.github` tests `templates/wyrd-release/` by rendering every part individually and in combination against fixture repositories containing `.intentional/release-model.json` and `.github/intentional/plan.json`, validating every rendered workflow with `actionlint`, verifying zero filename overlap with `release-chain`, verifying that every hook workflow passes `release-chain`'s `hook-triggers` rules (`workflow_call`, no required inputs, no tag/release triggers), and proving the `homebrew` and `repo-wyrd-foo` actions against `release-chain`'s contract inputs.
