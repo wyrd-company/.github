@@ -1,0 +1,31 @@
+$schema: https://refinery.systems/ontology/decision-record
+name: Store Terraform state in Azure Blob Storage with OIDC and run app applies in gated GitHub Actions environments
+relationships:
+  contextualizes:
+    - terraform-execution
+description: >-
+  Each Wyrd application declares its own cloud resources in `infra/` inside its own repository, while `wyrd-infrastructure` owns shared delivery infrastructure (`wyrd-company/.github#20`). Two foundational operational choices affect every repository with `infra/`: where remote Terraform state is stored and locked, and whether application `terraform apply` runs in GitHub Actions (with staging automatic and production human-gated) or exclusively from an operator's workstation.
+considered-options:
+  1: >-
+    Store remote state for both app `infra/` and `wyrd-infrastructure` in a centralized, versioned Azure Blob Storage account (`azurerm` backend with Entra ID OIDC federation, `use_azuread_auth = true`, and native blob-lease locking), and run app `terraform apply` in GitHub Actions inside separate `terraform-staging` (automatic on push to `main`) and `terraform-production` (human-gated) environments while keeping local attended apply as a break-glass path and keeping `wyrd-infrastructure` apply operator-attended/approved.
+  2: >-
+    Store remote state in a Cloudflare R2 bucket using Terraform's `s3` backend (`use_lockfile = true`, Terraform >= 1.10) authenticated with an Elegua-rotated R2 S3 API token pair, and run app `terraform apply` in gated GitHub Actions environments as in Option 1.
+  3: >-
+    Store remote state in Azure Blob Storage (or R2), but forbid `terraform apply` in GitHub Actions for application repositories—requiring an operator to run every staging and production apply manually from a workstation and push `refs/intentional-release/infra/<environment>`.
+decision-outcome:
+  chosen-option: 1
+  justification: >-
+    Azure Blob Storage with `use_oidc = true` and `use_azuread_auth = true` requires zero long-lived state credentials (unlike R2's S3 API key pair, which Elegua must rotate and distribute to every repository), provides mature native blob-lease locking and prefix-level Azure RBAC isolation per repository, and aligns with `delivery-standard`'s federation-first credential posture (Wyrd already operates Entra ID and Azure Key Vault for delivery). Running app `terraform apply` in GitHub Actions (automatic for `terraform-staging`, human-gated for `terraform-production`) lets `release-chain`'s pre-deploy stall gate unblock staging automatically and unblock production from GitHub without requiring a workstation for every app release, while keeping `wyrd-infrastructure` apply strictly operator-attended/approved.
+expected-outcomes:
+  positive:
+    - >-
+      Zero static Terraform state credentials exist in GitHub secrets or Key Vault; Entra OIDC federation authenticates every plan and apply.
+    - >-
+      Staging infrastructure changes apply automatically on merge to `main` and automatically resume stalled `release.yml` runs without manual workstation work.
+    - >-
+      Production infrastructure changes remain behind explicit human approval (`terraform-production`), and local attended apply remains available as break-glass.
+  negative:
+    - >-
+      Every application repository with `infra/` requires a one-time Entra managed identity and RBAC grant provisioned by `wyrd-infrastructure` (even if the application itself deploys solely to Cloudflare).
+    - >-
+      GitHub Actions `terraform-staging` and `terraform-production` environments hold write-scoped cloud tokens (mitigated by default-branch restriction, separate staging/production scopes, and production human approval).
