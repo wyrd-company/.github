@@ -1,0 +1,13 @@
+$schema: https://refinery.systems/ontology/assumption
+relationships:
+  references:
+    - terraform-execution
+    - wyrd-release-sidecars
+description: >-
+  Once `wyrd-infrastructure` (or the foundation bootstrap) seeds a valid empty Terraform v4 `terraform.tfstate` blob inside `tfstate-<repo-slug>-<environment>`, Terraform's `azurerm` backend with `use_oidc = true` and `use_azuread_auth = true` runs `terraform init`, `terraform state pull`, and `terraform plan -lock=false -detailed-exitcode` cleanly using only `Storage Blob Data Reader` without issuing any blob write or lease request.
+end-descendant-type: spike
+evidence:
+  - >-
+    Terraform 1.13.5's `azurerm` backend (`internal/backend/remote-state/azure/backend_state.go#L99-L143`) acquires a blob lease and writes an empty initial state blob whenever the target blob is missing—even under `-lock=false`—which fails for `Storage Blob Data Reader`. Seeding a valid empty v4 `terraform.tfstate` blob during write-capable container provisioning ensures the blob always exists before any read-only plan runs.
+  - >-
+    Live verification of `terraform init`, `terraform state pull`, and `terraform plan -lock=false -detailed-exitcode` against a seeded empty v4 `terraform.tfstate` blob using a `Storage Blob Data Reader` Entra managed identity is required before shipping `templates/wyrd-release/`'s `terraform` part.
