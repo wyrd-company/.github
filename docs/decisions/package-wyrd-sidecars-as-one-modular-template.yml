@@ -1,0 +1,29 @@
+$schema: https://refinery.systems/ontology/decision-record
+name: Package Wyrd release sidecars as one modular Toha template with parts
+relationships:
+  contextualizes:
+    - wyrd-release-sidecars
+description: >-
+  Wyrd repositories adopting `wyrd-company/intentional-release#templates/release-chain` need up to four Wyrd-specific integrations: Terraform runner/state wiring, Homebrew tap formula generation for `wyrd-company/homebrew-tools`, `repo.wyrd.foo` Linux package submission, and `wyrd.foo` / dedicated Astro product-site release hooks. Those integrations must live in `wyrd-company/.github` rather than `intentional-release` and must stay easy to adopt, combine, and update across the fleet.
+considered-options:
+  1: >-
+    Ship one modular Toha template (`templates/wyrd-release/`) in `wyrd-company/.github` using Toha's native `parts: true` mechanism (`--with` / `--without`) with four selectable parts: `terraform`, `homebrew`, `repo-wyrd-foo`, and `docs-hooks`. Wrap external Wyrd action pins in sidecar-owned local composite actions and hook workflows so fleet-wide updates flow through a single Toha update without changing `release-chain` answers.
+  2: >-
+    Ship four separate independent Toha templates under `wyrd-company/.github/templates/` (`wyrd-terraform`, `wyrd-homebrew`, `wyrd-linux-packages`, `wyrd-docs-hooks`), each applied and tracked as its own entry in `.toha.json`.
+  3: >-
+    Add Wyrd-specific options directly into `wyrd-company/intentional-release#templates/release-chain`.
+decision-outcome:
+  chosen-option: 1
+  justification: >-
+    Option 3 violates `wyrd-company/intentional-release#83` by leaking Wyrd-bespoke tap, package-repository, docs-site, and Terraform wiring into the public `intentional-release` repository. Between Options 1 and 2, Toha's first-class `parts` support (`--with` / `--without`) was designed specifically to let one template manage composable optional capabilities while recording one `.toha.json` application entry, sharing common document reads (`.intentional/release-model.json` and `.github/intentional/plan.json`), sharing pinned base action SHAs, and cleanly pruning unmodified files when a part is removed. When an unselected part changes, `toha apply ... --update` reports `already-current` with zero diff, keeping fleet update noise minimal while avoiding up to five separate `.toha.json` entries per repository.
+expected-outcomes:
+  positive:
+    - >-
+      Each Wyrd repository carries at most two release-related `.toha.json` applications (`release-chain` and `wyrd-release`), simplifying fleet-wide Toha updates.
+    - >-
+      Adding or removing a Wyrd integration is a single `--with <part>` or `--without <part>` update with automatic cleanup of removed part files.
+    - >-
+      Updating a pinned SHA for `repo.wyrd.foo` or `wyrd.foo` in `wyrd-release` rolls out across the fleet via Toha without re-answering `release-chain`.
+  negative:
+    - >-
+      A commit to `templates/wyrd-release/` bumps the template revision for all adopters, so an update orchestrator checks repos even when only an unselected part changed (where Toha exits with `already-current` and opens no PR).

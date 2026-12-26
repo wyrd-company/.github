@@ -1,0 +1,31 @@
+$schema: https://refinery.systems/ontology/decision-record
+name: Store Terraform state in isolated Azure Blob containers with OIDC and route tokens through Azure Key Vault
+relationships:
+  contextualizes:
+    - terraform-execution
+description: >-
+  Each Wyrd application declares its own cloud resources in `infra/` inside its own repository, while `wyrd-infrastructure` owns shared delivery infrastructure (`wyrd-company/.github#20`). Three operational choices shape every repository with `infra/`: where remote Terraform state is isolated and locked, how provider tokens reach Terraform jobs under `delivery-standard`, and where application `terraform apply` runs across public/Enterprise and private Free/Pro/Team repositories.
+considered-options:
+  1: >-
+    Store remote state in dedicated per-`(repository, environment)` Azure Blob containers (`tfstate-<repo-slug>-<env>`, plus `tfstate-wyrd-infrastructure`, each seeded once with a valid empty Terraform v4 `terraform.tfstate` blob during write-capable provisioning) inside a centralized versioned Azure Storage Account using `azurerm` with Entra OIDC (`use_oidc = true`, `use_azuread_auth = true`), run read-only `plan-<env>` with `-lock=false` under `Storage Blob Data Reader` serialized by per-environment Actions concurrency groups, route all Cloudflare Terraform tokens through per-environment Azure Key Vaults provisioned by `wyrd-infrastructure`/Airlock and rotated by Elegua (zero secrets in GitHub environments), run CI pre-production applies automatically and reviewer-gated CI production applies (`production`, `github-pages`, or foundation `terraform-apply`) only on public/Enterprise repos with verified required reviewers (binding apply to stable state identity `(state-lineage, state-serial, state-sha256)` + full canonical `plan-digest` with no `.tfplan` artifact), and constrain private Free/Pro/Team production and foundation applies to attended operator runs outside Actions.
+  2: >-
+    Store remote state in a Cloudflare R2 bucket using Terraform's `s3` backend (`use_lockfile = true`, Terraform >= 1.10) authenticated with an Elegua-rotated R2 S3 API token pair held in Key Vault, and run app `terraform apply` under the same gating rules as Option 1.
+  3: >-
+    Store remote state in dedicated Azure Blob containers as in Option 1, but forbid `terraform apply` in GitHub Actions for all application repositories—requiring an operator to run every staging and production apply manually from a workstation and push `refs/intentional-release/infra/<environment>`.
+decision-outcome:
+  chosen-option: 1
+  justification: >-
+    Per-`(repository, environment)` Azure Blob containers with `use_oidc = true` and `use_azuread_auth = true` enforce hard container-scope Azure RBAC isolation (unlike a single shared container), eliminate static state-bucket keys that Elegua would otherwise rotate for every repository, and pair cleanly with `-lock=false` read-only plans under `Storage Blob Data Reader` (avoiding Azure's `blobs/write` requirement for blob leases on plan) plus native Azure blob leases (`-lock=true`) on `Storage Blob Data Contributor` applies. Routing Cloudflare Terraform tokens through Azure Key Vault keeps GitHub environments free of secret values as `delivery-standard` requires. Allowing automatic `terraform-staging` and reviewer-gated `terraform-production` on public/Enterprise repos unblocks `release-chain`'s pre-deploy stall gate without requiring a workstation, while constraining private Free/Pro/Team production applies to attended operator runs prevents plain `workflow_dispatch` (`actions: write`) from masquerading as production approval.
+expected-outcomes:
+  positive:
+    - >-
+      Zero static Terraform state credentials or GitHub environment secrets exist; Entra OIDC federation authenticates state access and Key Vault secret retrieval end to end.
+    - >-
+      Hard per-`(repository, environment)` container RBAC prevents cross-repository and staging-to-production state access.
+    - >-
+      Pre-production infrastructure changes apply automatically on merge to `main` and automatically resume stalled `release.yml` runs, while production (`production`, `github-pages`) and foundation applies enforce real human authority on every GitHub plan tier and bind approval to stable state identity `(state-lineage, state-serial, state-sha256)` and full canonical `plan-digest` without uploading sensitive `.tfplan` artifacts.
+  negative:
+    - >-
+      Every application repository with `infra/` requires one-time provisioning in `wyrd-infrastructure` (per-environment state containers, Entra managed identities, and Key Vaults) even when the app deploys solely to Cloudflare.
+    - >-
+      Private repositories on GitHub Free, Pro, or Team plans require an attended operator apply for `production` infrastructure changes until an operator-verified approval mechanism is extended to Terraform.
