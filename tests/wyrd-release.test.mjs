@@ -238,6 +238,7 @@ test('standalone Terraform-first adoption without release-chain files succeeds f
         terraform_auto_apply_staging: true,
         terraform_use_github_environments: true,
         terraform_production_approval_path: approvalPath,
+        ...(approvalPath === 'service' ? { terraform_allow_unreleased_service_approval: true } : {}),
         terraform_manage_backend: true,
         terraform_state_container_prefix: 'tfstate-standalone-app',
       },
@@ -363,6 +364,7 @@ test('gated Terraform Mode A service and Mode B private GitHub Free enforce serv
       terraform_auto_apply_staging: true,
       terraform_use_github_environments: true,
       terraform_production_approval_path: 'service',
+      terraform_allow_unreleased_service_approval: true,
       terraform_manage_backend: true,
       terraform_state_container_prefix: 'tfstate-private-team-app',
     },
@@ -411,6 +413,7 @@ test('gated Terraform Mode A service and Mode B private GitHub Free enforce serv
       terraform_version: '1.17.3',
       terraform_auto_apply_staging: true,
       terraform_use_github_environments: false,
+      terraform_allow_unreleased_service_approval: true,
       terraform_manage_backend: true,
       terraform_state_container_prefix: 'tfstate-private-free-app',
     },
@@ -441,8 +444,118 @@ test('gated Terraform Mode A service and Mode B private GitHub Free enforce serv
     assert.match(applyStaging, /vars\.TERRAFORM_STAGING_KEY_VAULT_URL/);
     assert.match(applyProd, /vars\.TERRAFORM_PRODUCTION_AZURE_CLIENT_ID/);
     assert.match(applyProd, /vars\.TERRAFORM_PRODUCTION_KEY_VAULT_URL/);
+    assert.match(modeB.stdout, /PREVIEW ONLY \(blocked by wyrd-company\/intentional-release#250\)/);
   } finally {
     modeB.cleanup();
+  }
+});
+
+test('Review Round 1 guards: reserved plan env, service gate (#250), staging auto-apply=false zero-diff, after-apply container prefix, and same-tree/untagged-landed wakeup', () => {
+  // 1) 'plan' environment name is rejected in interview (Toha protocol status: "ended", kind: "stop", 0 files)
+  const badPlan = renderWyrdRelease({
+    parts: ['terraform'],
+    answers: {
+      default_branch: 'main',
+      has_release_chain_plan: false,
+      terraform_release_chain_gate: false,
+      infra_path: 'infra',
+      terraform_environments: 'plan production',
+      terraform_version: '1.17.3',
+      terraform_auto_apply_staging: true,
+      terraform_use_github_environments: true,
+      terraform_production_approval_path: 'github-environment',
+      terraform_manage_backend: true,
+      terraform_state_container_prefix: 'tfstate-bad-plan',
+    },
+  });
+  try {
+    const resp = JSON.parse(badPlan.stdout);
+    assert.equal(resp.status, 'ended');
+    assert.equal(resp.kind, 'stop');
+    assert.match(resp.label, /reserved/);
+    assert.equal(badPlan.files.length, 0);
+  } finally {
+    badPlan.cleanup();
+  }
+
+  // 2) service approval and Mode B are gated by default until intentional-release#250 ships
+  for (const answers of [
+    {
+      default_branch: 'main',
+      has_release_chain_plan: false,
+      terraform_release_chain_gate: false,
+      infra_path: 'infra',
+      terraform_environments: 'staging production',
+      terraform_version: '1.17.3',
+      terraform_auto_apply_staging: true,
+      terraform_use_github_environments: true,
+      terraform_production_approval_path: 'service',
+      terraform_allow_unreleased_service_approval: false,
+      terraform_manage_backend: true,
+      terraform_state_container_prefix: 'tfstate-gated',
+    },
+    {
+      default_branch: 'main',
+      has_release_chain_plan: false,
+      terraform_release_chain_gate: false,
+      infra_path: 'infra',
+      terraform_environments: 'staging production',
+      terraform_version: '1.17.3',
+      terraform_auto_apply_staging: true,
+      terraform_use_github_environments: false,
+      terraform_allow_unreleased_service_approval: false,
+      terraform_manage_backend: true,
+      terraform_state_container_prefix: 'tfstate-gated-free',
+    },
+  ]) {
+    const gated = renderWyrdRelease({ parts: ['terraform'], answers });
+    try {
+      const resp = JSON.parse(gated.stdout);
+      assert.equal(resp.status, 'ended');
+      assert.equal(resp.kind, 'stop');
+      assert.match(resp.label, /intentional-release#250/);
+      assert.equal(gated.files.length, 0);
+    } finally {
+      gated.cleanup();
+    }
+  }
+
+  // 3) terraform_auto_apply_staging: false with gate enabled still records zero-diff for staging
+  const noAutoStaging = renderWyrdRelease({
+    parts: ['terraform'],
+    planJson: WORKER_PLAN_JSON,
+    answers: {
+      default_branch: 'main',
+      has_release_chain_plan: true,
+      terraform_release_chain_gate: true,
+      infra_path: 'infra',
+      terraform_environments: 'staging production',
+      terraform_version: '1.17.3',
+      terraform_auto_apply_staging: false,
+      terraform_use_github_environments: true,
+      terraform_production_approval_path: 'github-environment',
+      terraform_manage_backend: true,
+      terraform_state_container_prefix: 'tfstate-manual-staging',
+    },
+  });
+  try {
+    runActionlint(noAutoStaging.dir);
+    const tf = noAutoStaging.read('.github/workflows/terraform.yml');
+    const planExec = noAutoStaging.read('.github/workflows/terraform-plan-exec.yml');
+    assert.doesNotMatch(tf, /begin-apply-staging:/);
+    assert.doesNotMatch(tf, /apply-staging:/);
+    assert.match(tf, /record-and-resume-staging:/);
+    assert.match(tf, /record-and-resume-staging:[\s\S]*?--mode=zero-diff --expected-infra-oid="\$EXPECTED_INFRA_OID"/);
+    // 4) after-apply command passes --state-container-prefix matching rendered CONTAINER_PREFIX
+    const afterApply = JSON.parse(noAutoStaging.stdout).messages.join('\n');
+    assert.match(afterApply, /--state-container-prefix "tfstate-manual-staging"/);
+    assert.match(planExec, /CONTAINER_PREFIX:\s*"tfstate-manual-staging"/);
+    // 5) wakeup uses infra_detect_release and compares release tree against default_tree
+    assert.match(tf, /source \.github\/actions\/intentional-release\/infra\/common\.sh/);
+    assert.match(tf, /infra_detect_release "\$DEFAULT_BRANCH"/);
+    assert.match(tf, /if \[\[ "\$rel_tree" != "\$default_tree" \]\]; then/);
+  } finally {
+    noAutoStaging.cleanup();
   }
 });
 
@@ -772,10 +885,23 @@ elif args[:3] == ["storage", "account", "show"]:
         print("/subscriptions/sub-1234/resourceGroups/rg-wyrd-terraform/providers/Microsoft.Storage/storageAccounts/stwyrdterraform")
     else:
         print(json.dumps({"id": "/subscriptions/sub-1234/resourceGroups/rg-wyrd-terraform/providers/Microsoft.Storage/storageAccounts/stwyrdterraform"}))
+elif args[:3] == ["storage", "container", "exists"]:
+    cname = args[args.index("--name") + 1]
+    exists = cname in st.get("existing_containers", {})
+    print("true" if exists else "false")
+elif args[:4] == ["storage", "container", "metadata", "show"]:
+    cname = args[args.index("--name") + 1]
+    print(json.dumps(st.get("existing_containers", {}).get(cname, {})))
 elif args[:3] == ["storage", "blob", "exists"]:
     cname = args[args.index("--container-name") + 1]
     exists = cname in st.get("existing_blobs", [])
     print("true" if exists else "false")
+elif args[:2] == ["identity", "show"]:
+    name = args[args.index("--name") + 1]
+    if name in st.get("existing_identities", {}):
+        print(json.dumps(st["existing_identities"][name]))
+    else:
+        sys.exit(1)
 elif args[:2] == ["identity", "create"]:
     name = args[args.index("--name") + 1]
     print(json.dumps({
@@ -784,7 +910,11 @@ elif args[:2] == ["identity", "create"]:
         "principalId": f"principal-{name}",
     }))
 elif args[:2] == ["keyvault", "show"]:
-    sys.exit(1)
+    name = args[args.index("--name") + 1]
+    if name in st.get("existing_keyvaults", {}):
+        print(json.dumps(st["existing_keyvaults"][name]))
+    else:
+        sys.exit(1)
 elif args[:2] == ["keyvault", "create"]:
     name = args[args.index("--name") + 1]
     print(json.dumps({
@@ -887,7 +1017,10 @@ else:
         },
       },
       default_can_admins_bypass: false,
-      existing_blobs: ['tfstate-demo-app-staging'],
+      existing_containers: {
+        'tfstate-demo-app-1469812157-staging': { wyrd_repo_id: '1469812157', wyrd_repo: 'wyrd-company/demo-app' },
+      },
+      existing_blobs: ['tfstate-demo-app-1469812157-staging'],
     },
     args: [
       '--repo',
@@ -903,11 +1036,39 @@ else:
   try {
     assert.equal(pass2.ok, true, `Pass 2 failed: ${pass2.stderr}`);
     const azCalls = pass2.calls.filter((c) => c.tool === 'az');
-    // Only production blob should be uploaded (staging already existed)
+    // Only production blob should be uploaded (staging already existed with matching repo_id)
     const blobUploads = azCalls.filter((c) => c.args.slice(0, 3).join(' ') === 'storage blob upload');
     assert.equal(blobUploads.length, 1);
-    assert.ok(blobUploads[0].args.includes('tfstate-demo-app-production'));
+    assert.ok(blobUploads[0].args.includes('tfstate-demo-app-1469812157-production'));
     assert.ok(blobUploads[0].args.includes('--if-none-match'));
+
+    // Identities include immutable repo_id discriminator
+    const idCreates = azCalls.filter((c) => c.args.slice(0, 2).join(' ') === 'identity create');
+    assert.equal(idCreates.length, 3);
+    assert.ok(idCreates.every((c) => c.args[c.args.indexOf('--name') + 1].endsWith('-1469812157')));
+
+    // Mode A environments receive TERRAFORM_STATE_RESOURCE_GROUP and TERRAFORM_STATE_STORAGE_ACCOUNT
+    const ghCalls = pass2.calls.filter((c) => c.tool === 'gh');
+    for (const ghEnv of ['terraform-plan', 'terraform-staging', 'terraform-production']) {
+      assert.ok(
+        ghCalls.some(
+          (c) =>
+            c.args.some((a) => a.includes(`/environments/${ghEnv}/variables`)) &&
+            c.args.includes('name=TERRAFORM_STATE_RESOURCE_GROUP') &&
+            c.args.includes('value=rg-wyrd-terraform'),
+        ),
+        `expected TERRAFORM_STATE_RESOURCE_GROUP on ${ghEnv}`,
+      );
+      assert.ok(
+        ghCalls.some(
+          (c) =>
+            c.args.some((a) => a.includes(`/environments/${ghEnv}/variables`)) &&
+            c.args.includes('name=TERRAFORM_STATE_STORAGE_ACCOUNT') &&
+            c.args.includes('value=stwyrdterraform'),
+        ),
+        `expected TERRAFORM_STATE_STORAGE_ACCOUNT on ${ghEnv}`,
+      );
+    }
 
     // Flexible FICs use immutable sub_claim_prefix and reusable job_workflow_ref
     const ficCalls = azCalls.filter((c) => c.args[0] === 'rest');
@@ -950,8 +1111,11 @@ else:
       'wyrd-company/legacy-pages',
       '--environments',
       'github-pages',
+      '--state-container-prefix',
+      'tfstate-legacy-custom',
       '--use-environments=false',
       '--approval-path=service',
+      '--allow-unreleased-service-approval',
     ],
   });
   try {
@@ -963,9 +1127,15 @@ else:
       'Mode B must not touch GitHub Environments',
     );
     const repoVarCalls = ghCalls.filter((c) => c.args.some((a) => a.includes('/actions/variables')));
+    assert.ok(repoVarCalls.some((c) => c.args.includes('name=TERRAFORM_STATE_RESOURCE_GROUP')));
+    assert.ok(repoVarCalls.some((c) => c.args.includes('name=TERRAFORM_STATE_STORAGE_ACCOUNT')));
     assert.ok(repoVarCalls.some((c) => c.args.includes('name=TERRAFORM_PLAN_AZURE_CLIENT_ID')));
     assert.ok(repoVarCalls.some((c) => c.args.includes('name=TERRAFORM_GITHUB_PAGES_AZURE_CLIENT_ID')));
     assert.ok(repoVarCalls.some((c) => c.args.includes('name=TERRAFORM_GITHUB_PAGES_KEY_VAULT_URL')));
+    const containerCreates = modeB.calls.filter(
+      (c) => c.tool === 'az' && c.args.slice(0, 3).join(' ') === 'storage container create',
+    );
+    assert.ok(containerCreates.some((c) => c.args.includes('tfstate-legacy-custom-github-pages')));
 
     const ficCalls = modeB.calls.filter((c) => c.tool === 'az' && c.args[0] === 'rest');
     assert.equal(ficCalls.length, 2);
@@ -991,7 +1161,7 @@ else:
         include_claim_keys: ['repository'],
       },
     },
-    args: ['--repo', 'wyrd-company/custom-oidc', '--use-environments=false'],
+    args: ['--repo', 'wyrd-company/custom-oidc', '--use-environments=false', '--allow-unreleased-service-approval'],
   });
   try {
     assert.equal(badOidc.ok, false);
@@ -999,5 +1169,72 @@ else:
     assert.equal(badOidc.calls.filter((c) => c.tool === 'az').length, 0);
   } finally {
     badOidc.cleanup();
+  }
+
+  // Case E: Fail closed on reserved environment name 'plan'
+  const planEnv = runMockBootstrap({
+    state: { repo: 'wyrd-company/demo-app', repo_id: 111, default_branch: 'main', oidc: { use_default: true, sub_claim_prefix: 'repo:wyrd-company/demo-app' } },
+    args: ['--repo', 'wyrd-company/demo-app', '--environments', 'plan production'],
+  });
+  try {
+    assert.equal(planEnv.ok, false);
+    assert.match(planEnv.stderr, /reserved/);
+    assert.equal(planEnv.calls.length, 0);
+  } finally {
+    planEnv.cleanup();
+  }
+
+  // Case F: Fail closed on --approval-path=service without --allow-unreleased-service-approval
+  const gatedService = runMockBootstrap({
+    state: { repo: 'wyrd-company/demo-app', repo_id: 111, default_branch: 'main', oidc: { use_default: true, sub_claim_prefix: 'repo:wyrd-company/demo-app' } },
+    args: ['--repo', 'wyrd-company/demo-app', '--use-environments=false'],
+  });
+  try {
+    assert.equal(gatedService.ok, false);
+    assert.match(gatedService.stderr, /intentional-release#250/);
+    assert.equal(gatedService.calls.length, 0);
+  } finally {
+    gatedService.cleanup();
+  }
+
+  // Case G: Fail closed on ownership mismatch for an existing custom-named container before RBAC/FIC mutation
+  const stolenContainer = runMockBootstrap({
+    state: {
+      repo: 'other-org/demo-app',
+      repo_id: 999999,
+      default_branch: 'main',
+      oidc: {
+        use_default: true,
+        use_immutable_subject: true,
+        sub_claim_prefix: 'repo:other-org@1/demo-app@999999',
+      },
+      existing_containers: {
+        'tfstate-shared-staging': { wyrd_repo_id: '1469812157', wyrd_repo: 'wyrd-company/demo-app' },
+      },
+    },
+    args: [
+      '--repo',
+      'other-org/demo-app',
+      '--environments',
+      'staging',
+      '--state-container-prefix',
+      'tfstate-shared',
+      '--use-environments=false',
+      '--approval-path=service',
+      '--allow-unreleased-service-approval',
+    ],
+  });
+  try {
+    assert.equal(stolenContainer.ok, false);
+    assert.match(stolenContainer.stderr, /already exists with wyrd_repo_id='1469812157'/);
+    // Must not grant RBAC on the colliding container
+    assert.equal(
+      stolenContainer.calls.filter(
+        (c) => c.tool === 'az' && c.args.slice(0, 3).join(' ') === 'role assignment create' && c.args.some((a) => a.includes('tfstate-shared-staging')),
+      ).length,
+      0,
+    );
+  } finally {
+    stolenContainer.cleanup();
   }
 });

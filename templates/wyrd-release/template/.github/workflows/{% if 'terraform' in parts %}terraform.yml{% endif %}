@@ -433,24 +433,28 @@ jobs:
 
           if grep -qx 'lease-cleared=true' "$rec_out"; then
             bash .github/actions/intentional-release/infra/resume-stalled.sh "$ENVIRONMENT"
-            # Wake contending deferred push if a newer default-branch infra tree is pending.
-            auth="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
-            echo "::add-mask::$auth"
-            g() {
-              GIT_CONFIG_COUNT=1 \
-                GIT_CONFIG_KEY_0="http.${SERVER_URL}/.extraheader" \
-                GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth" \
-                git "$@"
-            }
-            if [[ -z "$(g ls-remote origin "refs/intentional-release/infra-applying/${ENVIRONMENT}")" && -z "$(g ls-remote origin refs/heads/intentional-release/in-flight)" ]]; then
-              g fetch --quiet --no-tags --depth=1 origin "refs/heads/${DEFAULT_BRANCH}"
+            # Wake contending deferred push if a newer default-branch infra tree is pending
+            # and no conflicting in-flight or untagged landed release holds a different tree.
+            # shellcheck source=/dev/null
+            source .github/actions/intentional-release/infra/common.sh
+            if [[ -z "$(remote_oid infra_git_remote "refs/intentional-release/infra-applying/${ENVIRONMENT}")" ]]; then
+              infra_git_remote fetch --quiet --no-tags --depth=1 origin "refs/heads/${DEFAULT_BRANCH}"
               default_tree="$(git rev-parse "FETCH_HEAD:${INFRA_PATH}" 2>/dev/null || true)"
               applied_tree=""
-              if [[ -n "$(g ls-remote origin "refs/intentional-release/infra/${ENVIRONMENT}")" ]]; then
-                g fetch --quiet --no-tags origin "refs/intentional-release/infra/${ENVIRONMENT}"
-                applied_tree="$(git show --no-patch --format=%B FETCH_HEAD | awk 'index($0, "tree: ") == 1 { print substr($0, 7); exit }')"
+              if [[ -n "$(remote_oid infra_git_remote "refs/intentional-release/infra/${ENVIRONMENT}")" ]]; then
+                infra_git_remote fetch --quiet --no-tags origin "refs/intentional-release/infra/${ENVIRONMENT}"
+                applied_tree="$(infra_ref_field FETCH_HEAD tree)"
               fi
-              if [[ -n "$default_tree" && "$default_tree" != "$applied_tree" ]]; then
+              release_conflict=false
+              conflict_line="$(infra_detect_release "$DEFAULT_BRANCH")"
+              if [[ -n "$conflict_line" ]]; then
+                read -r rel_commit _rel_kind <<<"$conflict_line"
+                rel_tree="$(infra_tree_at_commit "$rel_commit" "$INFRA_PATH" || true)"
+                if [[ "$rel_tree" != "$default_tree" ]]; then
+                  release_conflict=true
+                fi
+              fi
+              if [[ "$release_conflict" == "false" && -n "$default_tree" && "$default_tree" != "$applied_tree" ]]; then
                 if [[ "$mode" != "release-lease" || "$default_tree" != "$INFRA_TREE" ]]; then
                   gh api --method POST "repos/${REPOSITORY}/actions/workflows/terraform.yml/dispatches" \
                     -f ref="$DEFAULT_BRANCH" -f "inputs[environment]=${ENVIRONMENT}" -f "inputs[action]=apply" || true
@@ -464,5 +468,40 @@ jobs:
             exit 1
           fi
 {%- endif %}
+{%- elif terraform_release_chain_gate %}
+
+  record-and-resume-{{ env_name }}:
+    name: Record {{ env_name }} zero-diff infrastructure
+    needs: plan-{{ env_name }}
+    if: >-{% raw %}
+      (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.action == 'apply')) &&
+      needs.plan-{% endraw %}{{ env_name }}{% raw %}.outputs.exit-code == '0'{% endraw %}
+    concurrency:
+      group: terraform-{{ env_name }}
+      cancel-in-progress: false
+      queue: max
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: write
+    steps:
+      - uses: actions/checkout@{{ actions.checkout }}
+        with:{% raw %}
+          ref: ${{ needs.plan-{% endraw %}{{ env_name }}{% raw %}.outputs.commit }}{% endraw %}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Record zero-diff and resume stalled release
+        env:{% raw %}
+          GH_TOKEN: ${{ github.token }}
+          COMMIT: ${{ needs.plan-{% endraw %}{{ env_name }}{% raw %}.outputs.commit }}
+          EXPECTED_INFRA_OID: ${{ needs.plan-{% endraw %}{{ env_name }}{% raw %}.outputs.expected-infra-oid }}{% endraw %}
+          DEFAULT_BRANCH: {{ default_branch | tojson }}
+          ENVIRONMENT: {{ env_name | tojson }}
+          INFRA_PATH: {{ infra_path | tojson }}
+        run: |
+          set -euo pipefail
+          bash .github/actions/intentional-release/infra/record-applied.sh "$ENVIRONMENT" "$INFRA_PATH" "$COMMIT" \
+            --mode=zero-diff --expected-infra-oid="$EXPECTED_INFRA_OID"
+          bash .github/actions/intentional-release/infra/resume-stalled.sh "$ENVIRONMENT"
 {%- endif %}
 {%- endfor %}

@@ -24,8 +24,12 @@ Options:
   --resource-group <name>          Azure resource group (default: rg-wyrd-terraform).
   --storage-account <name>         Shared Azure state storage account (default: stwyrdterraform).
   --location <region>              Azure region for created resources (default: eastus2).
-  --state-container-prefix <pfx>   Container prefix (default: tfstate-<repo-slug>).
+  --state-container-prefix <pfx>   Container prefix (default: tfstate-<repo-slug>-<repo-id>).
   --cloudflare-account-id <id>     Optional non-secret CLOUDFLARE_ACCOUNT_ID variable value.
+  --allow-unreleased-service-approval
+                                   Explicit opt-in required when --approval-path=service (or
+                                   --use-environments=false) before wyrd-company/intentional-release#250
+                                   ships /v1/terraform-approvals*.
   --dry-run                        Print planned operations without mutating Azure or GitHub.
   -h, --help                       Show this help message.
 EOF
@@ -52,6 +56,7 @@ STORAGE_ACCOUNT="stwyrdterraform"
 LOCATION="eastus2"
 STATE_CONTAINER_PREFIX=""
 CLOUDFLARE_ACCOUNT_ID=""
+ALLOW_UNRELEASED_SERVICE_APPROVAL="false"
 DRY_RUN="false"
 
 while [[ $# -gt 0 ]]; do
@@ -152,6 +157,10 @@ while [[ $# -gt 0 ]]; do
       CLOUDFLARE_ACCOUNT_ID="${1#*=}"
       shift
       ;;
+    --allow-unreleased-service-approval)
+      ALLOW_UNRELEASED_SERVICE_APPROVAL="true"
+      shift
+      ;;
     --dry-run)
       DRY_RUN="true"
       shift
@@ -182,6 +191,9 @@ fi
 if [[ "$USE_ENVIRONMENTS" == "false" && "$APPROVAL_PATH" != "service" ]]; then
   die "--use-environments=false requires --approval-path=service (GitHub Environments are unavailable on private GitHub Free repositories)"
 fi
+if [[ "$APPROVAL_PATH" == "service" && "$ALLOW_UNRELEASED_SERVICE_APPROVAL" != "true" ]]; then
+  die "Service-backed Terraform production approval (including private GitHub Free Mode B) is gated until wyrd-company/intentional-release#250 ships /v1/terraform-approvals*. Re-run with --allow-unreleased-service-approval only for preview testing."
+fi
 
 for cmd in gh az jq python3; do
   command -v "$cmd" >/dev/null 2>&1 || die "Required tool not found on PATH: $cmd"
@@ -192,16 +204,15 @@ REPO_NAME="${REPO#*/}"
 REPO_SLUG="$(printf '%s' "$REPO_NAME" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9-]+/-/g; s/^-+//; s/-+$//')"
 [[ -n "$REPO_SLUG" ]] || die "Could not derive repository slug from $REPO_NAME"
 
-if [[ -z "$STATE_CONTAINER_PREFIX" ]]; then
-  STATE_CONTAINER_PREFIX="tfstate-${REPO_SLUG}"
-fi
-
 # Parse environments (accept spaces or commas).
 ENVIRONMENTS_NORM="$(printf '%s' "$ENVIRONMENTS_RAW" | tr ',' ' ')"
 read -r -a ENVIRONMENTS <<<"$ENVIRONMENTS_NORM"
 [[ "${#ENVIRONMENTS[@]}" -gt 0 ]] || die "--environments must contain at least one environment"
 for env_name in "${ENVIRONMENTS[@]}"; do
   [[ "$env_name" =~ ^[a-z0-9][a-z0-9-]*$ ]] || die "Invalid environment name: $env_name"
+  if [[ "$env_name" == "plan" ]]; then
+    die "Environment name 'plan' is reserved for the read-only terraform-plan identity and environment."
+  fi
 done
 PROD_ENV="${ENVIRONMENTS[$((${#ENVIRONMENTS[@]} - 1))]}"
 
@@ -215,12 +226,41 @@ kv_name_for() {
   local clean_slug clean_suffix digest
   clean_slug="$(printf '%s' "$REPO_SLUG" | tr -cd 'a-z0-9' | cut -c1-8)"
   clean_suffix="$(printf '%s' "$suffix" | tr -cd 'a-z0-9' | cut -c1-4)"
-  digest="$(short_hash "${REPO}:${role}:${suffix}" 5)"
+  digest="$(short_hash "${REPO_ID}:${role}:${suffix}" 5)"
   if [[ "$role" == "plan" ]]; then
     printf 'kvtfp%s%s' "$clean_slug" "$digest" | cut -c1-24
   else
     printf 'kvtfa%s%s%s' "$clean_slug" "$clean_suffix" "$digest" | cut -c1-24
   fi
+}
+
+default_container_prefix() {
+  local max_env_len=0 env_n
+  for env_n in "${ENVIRONMENTS[@]}"; do
+    if ((${#env_n} > max_env_len)); then
+      max_env_len=${#env_n}
+    fi
+  done
+  local suffix="-${REPO_ID}"
+  # Azure container names are <= 63 chars: "tfstate-" + slug + "-" + repo_id + "-" + env
+  local budget=$((63 - 8 - ${#suffix} - 1 - max_env_len))
+  if ((budget < 1)); then
+    printf 'tfstate-%s' "$REPO_ID" | cut -c1-50
+    return 0
+  fi
+  local trimmed
+  trimmed="$(printf '%s' "$REPO_SLUG" | cut -c1-"$budget" | sed -E 's/-+$//')"
+  printf 'tfstate-%s-%s' "${trimmed:-repo}" "$REPO_ID"
+}
+
+identity_name_for() {
+  local role_part="$1"
+  local prefix="id-tf-${role_part}-"
+  local suffix="-${REPO_ID}"
+  local budget=$((128 - ${#prefix} - ${#suffix}))
+  local trimmed
+  trimmed="$(printf '%s' "$REPO_SLUG" | cut -c1-"$budget" | sed -E 's/-+$//')"
+  printf '%s%s%s' "$prefix" "${trimmed:-repo}" "$suffix"
 }
 
 env_var_key() {
@@ -274,7 +314,10 @@ if [[ -z "$SUB_CLAIM_PREFIX" ]]; then
 fi
 
 info "Repository ID: ${REPO_ID}, default branch: ${DEFAULT_BRANCH}, sub_claim_prefix: ${SUB_CLAIM_PREFIX}"
-info "Environments: ${ENVIRONMENTS[*]} (production destination: ${PROD_ENV}; use-environments=${USE_ENVIRONMENTS}; approval-path=${APPROVAL_PATH})"
+if [[ -z "$STATE_CONTAINER_PREFIX" ]]; then
+  STATE_CONTAINER_PREFIX="$(default_container_prefix)"
+fi
+info "Environments: ${ENVIRONMENTS[*]} (production destination: ${PROD_ENV}; state-container-prefix=${STATE_CONTAINER_PREFIX}; use-environments=${USE_ENVIRONMENTS}; approval-path=${APPROVAL_PATH})"
 
 # Step 2 (Mode A only): Provision GitHub Environments, deployment branch policies, and prod reviewers,
 # and verify read-back (including can_admins_bypass == false on github-environment) STRICTLY BEFORE
@@ -469,8 +512,15 @@ ensure_identity() {
     printf '%s\t%s\t%s\n' "/subscriptions/${SUBSCRIPTION_ID}/resourceGroups/${RESOURCE_GROUP}/providers/Microsoft.ManagedIdentity/userAssignedIdentities/${identity_name}" "00000000-0000-0000-0000-000000000000" "00000000-0000-0000-0000-000000000001"
     return 0
   fi
-  local id_json
-  id_json="$(az identity create --name "$identity_name" --resource-group "$RESOURCE_GROUP" --subscription "$SUBSCRIPTION_ID" --location "$LOCATION" -o json)"
+  local id_json existing_owner
+  if id_json="$(az identity show --name "$identity_name" --resource-group "$RESOURCE_GROUP" --subscription "$SUBSCRIPTION_ID" -o json 2>/dev/null)"; then
+    existing_owner="$(printf '%s' "$id_json" | jq -r '.tags["wyrd-repo-id"] // empty')"
+    if [[ "$existing_owner" != "$REPO_ID" ]]; then
+      die "Managed identity ${identity_name} already exists with wyrd-repo-id='${existing_owner:-<unset>}' (expected ${REPO_ID}); refusing to overwrite another repository's identity."
+    fi
+  else
+    id_json="$(az identity create --name "$identity_name" --resource-group "$RESOURCE_GROUP" --subscription "$SUBSCRIPTION_ID" --location "$LOCATION" --tags "wyrd-repo-id=${REPO_ID}" "wyrd-repo=${REPO}" -o json)"
+  fi
   printf '%s' "$id_json" | jq -r '[.id, .clientId, .principalId] | @tsv'
 }
 
@@ -508,11 +558,15 @@ ensure_key_vault() {
     printf 'https://%s.vault.azure.net/\n' "$kv_name"
     return 0
   fi
-  local kv_json kv_id kv_uri
+  local kv_json kv_id kv_uri existing_owner
   if az keyvault show --name "$kv_name" --resource-group "$RESOURCE_GROUP" --subscription "$SUBSCRIPTION_ID" >/dev/null 2>&1; then
     kv_json="$(az keyvault show --name "$kv_name" --resource-group "$RESOURCE_GROUP" --subscription "$SUBSCRIPTION_ID" -o json)"
+    existing_owner="$(printf '%s' "$kv_json" | jq -r '.tags["wyrd-repo-id"] // empty')"
+    if [[ "$existing_owner" != "$REPO_ID" ]]; then
+      die "Key Vault ${kv_name} already exists with wyrd-repo-id='${existing_owner:-<unset>}' (expected ${REPO_ID}); refusing to grant access to another repository's vault."
+    fi
   else
-    kv_json="$(az keyvault create --name "$kv_name" --resource-group "$RESOURCE_GROUP" --subscription "$SUBSCRIPTION_ID" --location "$LOCATION" --enable-rbac-authorization true -o json)"
+    kv_json="$(az keyvault create --name "$kv_name" --resource-group "$RESOURCE_GROUP" --subscription "$SUBSCRIPTION_ID" --location "$LOCATION" --enable-rbac-authorization true --tags "wyrd-repo-id=${REPO_ID}" "wyrd-repo=${REPO}" -o json)"
   fi
   kv_id="$(printf '%s' "$kv_json" | jq -r '.id')"
   kv_uri="$(printf '%s' "$kv_json" | jq -r '.properties.vaultUri')"
@@ -528,14 +582,33 @@ ensure_key_vault() {
 seed_empty_state_if_absent() {
   local container="$1"
   if [[ "$DRY_RUN" == "true" ]]; then
-    info "[dry-run] ensure container ${container} and seed empty v4 terraform.tfstate if absent"
+    info "[dry-run] ensure container ${container} (owned by repo_id=${REPO_ID}) and seed empty v4 terraform.tfstate if absent"
     return 0
   fi
-  az storage container create \
+  local container_exists meta_json existing_owner
+  container_exists="$(az storage container exists \
     --account-name "$STORAGE_ACCOUNT" \
     --name "$container" \
     --auth-mode login \
-    --output none
+    --query exists -o tsv)"
+  if [[ "$container_exists" == "true" ]]; then
+    meta_json="$(az storage container metadata show \
+      --account-name "$STORAGE_ACCOUNT" \
+      --name "$container" \
+      --auth-mode login \
+      -o json)"
+    existing_owner="$(printf '%s' "$meta_json" | jq -r '.wyrd_repo_id // empty')"
+    if [[ "$existing_owner" != "$REPO_ID" ]]; then
+      die "State container ${container} already exists with wyrd_repo_id='${existing_owner:-<unset>}' (expected ${REPO_ID}); refusing to grant access or seed state."
+    fi
+  else
+    az storage container create \
+      --account-name "$STORAGE_ACCOUNT" \
+      --name "$container" \
+      --metadata "wyrd_repo_id=${REPO_ID}" "wyrd_repo=${REPO}" \
+      --auth-mode login \
+      --output none
+  fi
 
   local exists
   exists="$(az storage blob exists \
@@ -565,7 +638,7 @@ seed_empty_state_if_absent() {
 }
 
 # Step 4: Provision read-only terraform-plan identity, Flexible FIC, and dedicated plan Key Vault.
-PLAN_IDENTITY_NAME="id-tf-plan-${REPO_SLUG}"
+PLAN_IDENTITY_NAME="$(identity_name_for plan)"
 info "Provisioning read-only plan identity ${PLAN_IDENTITY_NAME}"
 IFS=$'\t' read -r PLAN_ID PLAN_CLIENT_ID PLAN_PRINCIPAL_ID < <(ensure_identity "$PLAN_IDENTITY_NAME")
 
@@ -585,12 +658,16 @@ if [[ "$USE_ENVIRONMENTS" == "true" ]]; then
   set_env_variable "terraform-plan" "AZURE_CLIENT_ID" "$PLAN_CLIENT_ID"
   set_env_variable "terraform-plan" "AZURE_SUBSCRIPTION_ID" "$SUBSCRIPTION_ID"
   set_env_variable "terraform-plan" "AZURE_KEY_VAULT_URL" "$PLAN_KV_URI"
+  set_env_variable "terraform-plan" "TERRAFORM_STATE_RESOURCE_GROUP" "$RESOURCE_GROUP"
+  set_env_variable "terraform-plan" "TERRAFORM_STATE_STORAGE_ACCOUNT" "$STORAGE_ACCOUNT"
   if [[ -n "$CLOUDFLARE_ACCOUNT_ID" ]]; then
     set_env_variable "terraform-plan" "CLOUDFLARE_ACCOUNT_ID" "$CLOUDFLARE_ACCOUNT_ID"
   fi
 else
   set_repo_variable "AZURE_TENANT_ID" "$TENANT_ID"
   set_repo_variable "AZURE_SUBSCRIPTION_ID" "$SUBSCRIPTION_ID"
+  set_repo_variable "TERRAFORM_STATE_RESOURCE_GROUP" "$RESOURCE_GROUP"
+  set_repo_variable "TERRAFORM_STATE_STORAGE_ACCOUNT" "$STORAGE_ACCOUNT"
   if [[ -n "$CLOUDFLARE_ACCOUNT_ID" ]]; then
     set_repo_variable "CLOUDFLARE_ACCOUNT_ID" "$CLOUDFLARE_ACCOUNT_ID"
   fi
@@ -605,7 +682,7 @@ for env_name in "${ENVIRONMENTS[@]}"; do
   container_scope="${STORAGE_ACCOUNT_ID}/blobServices/default/containers/${container}"
   seed_empty_state_if_absent "$container"
 
-  env_identity_name="id-tf-${env_name}-${REPO_SLUG}"
+  env_identity_name="$(identity_name_for "$env_name")"
   info "Provisioning apply identity ${env_identity_name} for environment ${env_name}"
   IFS=$'\t' read -r env_id env_client_id env_principal_id < <(ensure_identity "$env_identity_name")
 
@@ -643,6 +720,8 @@ for env_name in "${ENVIRONMENTS[@]}"; do
     set_env_variable "terraform-${env_name}" "AZURE_CLIENT_ID" "$env_client_id"
     set_env_variable "terraform-${env_name}" "AZURE_SUBSCRIPTION_ID" "$SUBSCRIPTION_ID"
     set_env_variable "terraform-${env_name}" "AZURE_KEY_VAULT_URL" "$env_kv_uri"
+    set_env_variable "terraform-${env_name}" "TERRAFORM_STATE_RESOURCE_GROUP" "$RESOURCE_GROUP"
+    set_env_variable "terraform-${env_name}" "TERRAFORM_STATE_STORAGE_ACCOUNT" "$STORAGE_ACCOUNT"
     if [[ -n "$CLOUDFLARE_ACCOUNT_ID" ]]; then
       set_env_variable "terraform-${env_name}" "CLOUDFLARE_ACCOUNT_ID" "$CLOUDFLARE_ACCOUNT_ID"
     fi

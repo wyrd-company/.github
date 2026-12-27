@@ -96,6 +96,9 @@ interview:
       - flow: stop
         label: Name each Terraform environment only once.
         when: terraform_environments | split(' ') | unique | list | length != terraform_environments | split(' ') | list | length
+      - flow: stop
+        label: "The environment name 'plan' is reserved for the read-only terraform-plan identity and environment."
+        when: "'plan' in terraform_environments | split(' ') | list"
       - id: terraform_version
         type: text
         prompt: Which Terraform CLI version should CI run?
@@ -111,16 +114,26 @@ interview:
         type: confirm
         prompt: Use GitHub Environments for Terraform identities and variables?
         description: >-
-          Answer Yes for Public repositories and Private repositories on GitHub Pro, Team, or Enterprise Cloud (Mode A). Answer No for Private repositories on GitHub Free where GitHub Environments are unavailable (Mode B).
+          Answer Yes for Public repositories and Private repositories on GitHub Pro, Team, or Enterprise Cloud (Mode A). Answer No for Private repositories on GitHub Free where GitHub Environments are unavailable (Mode B; requires service-backed production approval, which is gated until wyrd-company/intentional-release#250 ships /v1/terraform-approvals*).
         default: true
       - id: terraform_production_approval_path
         type: select
         prompt: How is production Terraform apply approved?
         description: >-
-          Choose github-environment for Public and GitHub Enterprise Cloud repositories (enforcing required reviewers with can_admins_bypass: false on terraform-<prod_env>). Choose service for Private GitHub Free, Pro, or Team repositories (routing approvals through https://release.intentional.foo and terraform-apply.yml).
+          Choose github-environment for Public and GitHub Enterprise Cloud repositories (enforcing required reviewers with can_admins_bypass: false on terraform-<prod_env>). The service option (for Private GitHub Free, Pro, or Team repositories) is not yet usable in production until wyrd-company/intentional-release#250 lands /v1/terraform-approvals*.
         options: [github-environment, service]
         default: github-environment
         when: terraform_use_github_environments
+      - id: terraform_allow_unreleased_service_approval
+        type: confirm
+        prompt: Render preview service-backed Terraform approval workflows even though /v1/terraform-approvals* is not yet live (wyrd-company/intentional-release#250)?
+        description: >-
+          Leave No for real repositories. Answering Yes is only for pre-release testing before wyrd-company/intentional-release#250 ships the /v1/terraform-approvals* endpoints in https://release.intentional.foo.
+        default: false
+        when: "not terraform_use_github_environments or terraform_production_approval_path == 'service'"
+      - flow: stop
+        label: "Service-backed Terraform production approval (and private GitHub Free Mode B) is not yet available until wyrd-company/intentional-release#250 ships /v1/terraform-approvals*. Use github-environment on public or Enterprise Cloud repositories, or wait for #250."
+        when: "(not terraform_use_github_environments or terraform_production_approval_path == 'service') and not terraform_allow_unreleased_service_approval"
       - id: terraform_manage_backend
         type: confirm
         prompt: Render and manage infra/backend.tf for Wyrd's Azure OIDC azurerm backend?
@@ -128,6 +141,8 @@ interview:
       - id: terraform_state_container_prefix
         type: text
         prompt: Azure Blob state container prefix (each environment uses <prefix>-<env>)?
+        description: >-
+          Include a repository-unique slug (passed to scripts/bootstrap-terraform-repo.sh --state-container-prefix so rendered workflows and Azure state containers always agree; bootstrap rejects reusing a container owned by another repository ID).
         default: tfstate-app
         required: true
         validate:
@@ -256,12 +271,12 @@ messages:
   after-apply: |-
     Commit the rendered Wyrd sidecar files. Then complete the one-time setup for your selected parts:
     {%- if 'terraform' in parts %}
-    - Run wyrd-company/.github's bootstrap script once to provision Azure Blob state containers ({{ terraform_state_container_prefix }}-<env> with seeded empty v4 state), Entra Flexible FIC identities, dedicated read-only plan Key Vault + per-environment write Key Vaults, and initial non-secret variables:
-      ./scripts/bootstrap-terraform-repo.sh --repo OWNER/REPO --environments "{{ terraform_environments }}" --use-environments={{ 'true' if terraform_use_github_environments else 'false' }} --approval-path={{ effective_terraform_approval_path }}{% if effective_terraform_approval_path == 'github-environment' %} --prod-reviewers <user-or-team>{% endif %}
+    - Run wyrd-company/.github's bootstrap script once to provision Azure Blob state containers ({{ terraform_state_container_prefix }}-<env> with seeded empty v4 state), Entra Flexible FIC identities, dedicated read-only plan Key Vault + per-environment write Key Vaults, and initial non-secret variables (including TERRAFORM_STATE_RESOURCE_GROUP and TERRAFORM_STATE_STORAGE_ACCOUNT):
+      ./scripts/bootstrap-terraform-repo.sh --repo OWNER/REPO --environments "{{ terraform_environments }}" --state-container-prefix "{{ terraform_state_container_prefix }}" --use-environments={{ 'true' if terraform_use_github_environments else 'false' }} --approval-path={{ effective_terraform_approval_path }}{% if effective_terraform_approval_path == 'github-environment' %} --prod-reviewers <user-or-team>{% else %} --allow-unreleased-service-approval{% endif %}
     {%- if effective_terraform_approval_path == 'github-environment' %}
     - On a fresh github-environment repository, Pass 1 creates the environments, default-branch policy, and reviewers, then exits cleanly before creating Entra FICs so you can uncheck "Allow administrators to bypass configured protection rules" (can_admins_bypass: false) on terraform-{{ terraform_prod_env }} in GitHub Settings -> Environments and re-run the idempotent bootstrap script.
     {%- else %}
-    - Install the Intentional Release GitHub App on this repository so https://release.intentional.foo can post Intentional Terraform ({{ terraform_prod_env }}) Check Runs, serialize single-claimant /claim checks, reconcile abandoned claims, verify live {{ default_branch }}:{{ infra_path }} tree freshness, and dispatch terraform-apply.yml.{% if not terraform_use_github_environments %} Note that on private GitHub Free repositories without enforced branch rulesets or environment reviewers, default-branch writers are trusted not to edit .github/workflows/terraform-apply-{{ terraform_prod_env }}.yml to skip the /claim check.{% endif %}
+    - PREVIEW ONLY (blocked by wyrd-company/intentional-release#250): The /v1/terraform-approvals* endpoints in https://release.intentional.foo are not yet deployed, so production applies via terraform-apply.yml cannot execute until #250 lands and the Intentional Release GitHub App is installed on this repository.{% if not terraform_use_github_environments %} Note that on private GitHub Free repositories without enforced branch rulesets or environment reviewers, default-branch writers are trusted not to edit .github/workflows/terraform-apply-{{ terraform_prod_env }}.yml to skip the /claim check.{% endif %}
     {%- endif %}
     {%- if terraform_release_chain_gate %}
     - Configure release-chain with infra_gate: true, infra_path: {{ infra_path }}, and infra_workflow: terraform.yml so release-chain stalls deployments until Terraform applies and wakes deferred Terraform runs after releases end or are abandoned.

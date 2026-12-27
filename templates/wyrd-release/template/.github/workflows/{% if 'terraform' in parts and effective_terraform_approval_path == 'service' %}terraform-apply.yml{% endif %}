@@ -281,23 +281,26 @@ jobs:
             --mode="$mode" --lease-oid "$LEASE_OID"
           if grep -qx 'lease-cleared=true' "$rec_out"; then
             bash .github/actions/intentional-release/infra/resume-stalled.sh "$ENVIRONMENT"
-            auth="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
-            echo "::add-mask::$auth"
-            g() {
-              GIT_CONFIG_COUNT=1 \
-                GIT_CONFIG_KEY_0="http.${SERVER_URL}/.extraheader" \
-                GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth" \
-                git "$@"
-            }
-            if [[ -z "$(g ls-remote origin "refs/intentional-release/infra-applying/${ENVIRONMENT}")" && -z "$(g ls-remote origin refs/heads/intentional-release/in-flight)" ]]; then
-              g fetch --quiet --no-tags --depth=1 origin "refs/heads/${DEFAULT_BRANCH}"
+            # shellcheck source=/dev/null
+            source .github/actions/intentional-release/infra/common.sh
+            if [[ -z "$(remote_oid infra_git_remote "refs/intentional-release/infra-applying/${ENVIRONMENT}")" ]]; then
+              infra_git_remote fetch --quiet --no-tags --depth=1 origin "refs/heads/${DEFAULT_BRANCH}"
               default_tree="$(git rev-parse "FETCH_HEAD:${INFRA_PATH}" 2>/dev/null || true)"
               applied_tree=""
-              if [[ -n "$(g ls-remote origin "refs/intentional-release/infra/${ENVIRONMENT}")" ]]; then
-                g fetch --quiet --no-tags origin "refs/intentional-release/infra/${ENVIRONMENT}"
-                applied_tree="$(git show --no-patch --format=%B FETCH_HEAD | awk 'index($0, "tree: ") == 1 { print substr($0, 7); exit }')"
+              if [[ -n "$(remote_oid infra_git_remote "refs/intentional-release/infra/${ENVIRONMENT}")" ]]; then
+                infra_git_remote fetch --quiet --no-tags origin "refs/intentional-release/infra/${ENVIRONMENT}"
+                applied_tree="$(infra_ref_field FETCH_HEAD tree)"
               fi
-              if [[ -n "$default_tree" && "$default_tree" != "$applied_tree" ]]; then
+              release_conflict=false
+              conflict_line="$(infra_detect_release "$DEFAULT_BRANCH")"
+              if [[ -n "$conflict_line" ]]; then
+                read -r rel_commit _rel_kind <<<"$conflict_line"
+                rel_tree="$(infra_tree_at_commit "$rel_commit" "$INFRA_PATH" || true)"
+                if [[ "$rel_tree" != "$default_tree" ]]; then
+                  release_conflict=true
+                fi
+              fi
+              if [[ "$release_conflict" == "false" && -n "$default_tree" && "$default_tree" != "$applied_tree" ]]; then
                 if [[ "$mode" != "release-lease" || "$default_tree" != "$INFRA_TREE" ]]; then
                   gh api --method POST "repos/${REPOSITORY}/actions/workflows/terraform.yml/dispatches" \
                     -f ref="$DEFAULT_BRANCH" -f "inputs[environment]=${ENVIRONMENT}" -f "inputs[action]=apply" || true
