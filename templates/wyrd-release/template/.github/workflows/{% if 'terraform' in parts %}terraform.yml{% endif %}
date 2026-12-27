@@ -1,0 +1,494 @@
+# Rendered by wyrd-company/.github#templates/wyrd-release (part: terraform).
+name: Terraform
+
+on:
+  pull_request:
+    paths:
+      - {{ (infra_path ~ "/**") | tojson }}
+      - ".github/workflows/terraform*.yml"
+  push:
+    branches: [{{ default_branch | tojson }}]
+    paths:
+      - {{ (infra_path ~ "/**") | tojson }}
+      - ".github/workflows/terraform*.yml"
+  schedule:
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Target environment (all, or one configured environment)
+        required: false
+        type: choice
+        default: all
+        options:
+          - all
+{%- for env_name in terraform_env_list %}
+          - {{ env_name }}
+{%- endfor %}
+      action:
+        description: Read-only plan or apply
+        required: false
+        type: choice
+        default: plan
+        options:
+          - plan
+          - apply
+{%- if terraform_pre_prod_envs | length > 0 and not terraform_auto_apply_staging %}
+      apply_manual_staging:
+        description: Explicitly apply manual-only pre-production environment changes (defaults to false so automated release and recorder wakeups never apply staging)
+        required: false
+        type: boolean
+        default: false
+{%- endif %}
+
+permissions: {}
+
+jobs:
+  validate:
+    name: Validate Terraform
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@{{ actions.checkout }}
+        with:
+          persist-credentials: false
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@{{ actions["setup-terraform"] }}
+        with:
+          terraform_version: {{ terraform_version | tojson }}
+          terraform_wrapper: false
+      - name: Format and validate {{ infra_path }}
+        run: |
+          terraform -chdir={{ infra_path | tojson }} fmt -check -recursive
+          terraform -chdir={{ infra_path | tojson }} init -backend=false -input=false
+          terraform -chdir={{ infra_path | tojson }} validate
+{%- if terraform_release_chain_gate %}
+      - name: Verify release-chain infrastructure gate helpers
+        run: |
+          for helper in common.sh begin-apply.sh check-in-flight.sh record-applied.sh resume-stalled.sh; do
+            if [[ ! -f ".github/actions/intentional-release/infra/${helper}" ]]; then
+              echo "::error::Missing .github/actions/intentional-release/infra/${helper}; re-render release-chain with infra_gate: true or set terraform_release_chain_gate: false."
+              exit 1
+            fi
+          done
+{%- endif %}
+{%- if terraform_use_github_environments %}
+
+  verify-terraform-environments:
+    name: Verify GitHub Environment protection policies
+    needs: validate
+    if: >-{% raw %}
+      github.event_name != 'pull_request' &&
+      github.ref == format('refs/heads/{0}', {% endraw %}{{ default_branch | tojson | replace('"', "'") }}{% raw %}){% endraw %}
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+    steps:
+      - name: Verify default-branch policies and production reviewers
+        env:{% raw %}
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_ENV: ${{ inputs.environment || 'all' }}
+          INPUT_ACTION: ${{ inputs.action || 'apply' }}
+          REPOSITORY: ${{ github.repository }}{% endraw %}
+          DEFAULT_BRANCH: {{ default_branch | tojson }}
+          ALL_ENVS: {{ terraform_environments | tojson }}
+          PROD_ENV: {{ terraform_prod_env | tojson }}
+          APPROVAL_PATH: {{ effective_terraform_approval_path | tojson }}
+        run: |
+          set -euo pipefail
+          check_env() {
+            local gh_env="$1" require_prod="$2"
+            local info policies
+            info="$(gh api "repos/${REPOSITORY}/environments/${gh_env}")"
+            if ! jq -e '.deployment_branch_policy.custom_branch_policies == true and .deployment_branch_policy.protected_branches == false' <<<"$info" >/dev/null; then
+              echo "::error::Environment ${gh_env} must enforce custom_branch_policies=true and protected_branches=false."
+              exit 1
+            fi
+            policies="$(gh api "repos/${REPOSITORY}/environments/${gh_env}/deployment-branch-policies")"
+            if ! jq -e --arg branch "$DEFAULT_BRANCH" '.branch_policies | length == 1 and .[0].name == $branch and .[0].type == "branch"' <<<"$policies" >/dev/null; then
+              echo "::error::Environment ${gh_env} must allow only branch ${DEFAULT_BRANCH}."
+              exit 1
+            fi
+            if [[ "$require_prod" == "true" ]]; then
+              if ! jq -e '.can_admins_bypass == false and ([.protection_rules[] | select(.type == "required_reviewers") | .reviewers | length] | add // 0) >= 1' <<<"$info" >/dev/null; then
+                echo "::error::Environment ${gh_env} must enforce required_reviewers and can_admins_bypass=false."
+                exit 1
+              fi
+            fi
+          }
+          check_env "terraform-plan" "false"
+          read -r -a envs <<<"$ALL_ENVS"
+          for env_name in "${envs[@]}"; do
+            if [[ "$EVENT_NAME" == "workflow_dispatch" && "$INPUT_ENV" != "all" && "$INPUT_ENV" != "$env_name" ]]; then
+              continue
+            fi
+            need_prod="false"
+            if [[ "$APPROVAL_PATH" == "github-environment" && "$env_name" == "$PROD_ENV" && "$EVENT_NAME" != "schedule" && ! ("$EVENT_NAME" == "workflow_dispatch" && "$INPUT_ACTION" == "plan") ]]; then
+              need_prod="true"
+            fi
+            check_env "terraform-${env_name}" "$need_prod"
+          done
+{%- endif %}
+{%- set plan_needs = 'verify-terraform-environments' if terraform_use_github_environments else 'validate' %}
+{%- for env_name in terraform_env_list %}
+{%- set is_prod = (env_name == terraform_prod_env) %}
+{%- set is_service_prod = (is_prod and effective_terraform_approval_path == 'service') %}
+{%- set auto_apply_on_push = (is_prod and effective_terraform_approval_path == 'github-environment') or ((not is_prod) and terraform_auto_apply_staging) %}
+{%- set apply_trigger = "(github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.action == 'apply'))" if auto_apply_on_push else "(github.event_name == 'workflow_dispatch' && inputs.action == 'apply' && inputs.apply_manual_staging == true)" %}
+
+  plan-{{ env_name }}:
+    needs: {{ plan_needs }}
+    if: >-{% raw %}
+      github.event_name != 'pull_request' &&
+      github.ref == format('refs/heads/{0}', {% endraw %}{{ default_branch | tojson | replace('"', "'") }}{% raw %}) &&
+      (github.event_name != 'workflow_dispatch' || inputs.environment == 'all' || inputs.environment == {% endraw %}{{ env_name | tojson | replace('"', "'") }}{% raw %}){% endraw %}
+    concurrency:
+      group: terraform-{{ env_name }}
+      cancel-in-progress: false
+      queue: max
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/terraform-plan-exec.yml
+    with:
+      environment: {{ env_name | tojson }}
+      fail-on-changes: {% raw %}${{ github.event_name == 'schedule' }}{% endraw %}
+{%- if is_service_prod %}
+
+  retire-superseded-approval-{{ env_name }}:
+    name: Retire superseded {{ env_name }} approval on zero-diff
+    needs: plan-{{ env_name }}
+    if: >-{% raw %}
+      (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.action == 'apply')) &&
+      needs.plan-{% endraw %}{{ env_name }}{% raw %}.outputs.exit-code == '0'{% endraw %}
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+    steps:
+      - name: Notify approval service of zero-diff superseding plan
+        env:{% raw %}
+          COMMIT: ${{ needs.plan-{% endraw %}{{ env_name }}{% raw %}.outputs.commit }}
+          INFRA_TREE: ${{ needs.plan-{% endraw %}{{ env_name }}{% raw %}.outputs.infra-tree }}
+          PLAN_RUN_ID: ${{ needs.plan-{% endraw %}{{ env_name }}{% raw %}.outputs.plan-run-id }}
+          PLAN_RUN_ATTEMPT: ${{ needs.plan-{% endraw %}{{ env_name }}{% raw %}.outputs.plan-run-attempt }}{% endraw %}
+          ENVIRONMENT: {{ env_name | tojson }}
+          INFRA_PATH: {{ infra_path | tojson }}
+        run: |
+          set -euo pipefail
+          token_resp="$(curl --fail --silent --show-error \
+            -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
+            "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=https://release.intentional.foo")"
+          oidc_token="$(jq -er '.value' <<<"$token_resp")"
+          echo "::add-mask::$oidc_token"
+          payload="$(jq -nc \
+            --arg environment "$ENVIRONMENT" \
+            --arg commit "$COMMIT" \
+            --arg infra_path "$INFRA_PATH" \
+            --arg infra_tree "$INFRA_TREE" \
+            --arg plan_run_id "$PLAN_RUN_ID" \
+            --arg plan_run_attempt "$PLAN_RUN_ATTEMPT" \
+            '{mode: "zero-diff", environment: $environment, commit: $commit, infra_path: $infra_path, infra_tree: $infra_tree, plan_run_id: $plan_run_id, plan_run_attempt: $plan_run_attempt}')"
+          curl --fail --silent --show-error --max-time 30 \
+            -X POST "https://release.intentional.foo/v1/terraform-approvals/supersede" \
+            -H "Authorization: Bearer ${oidc_token}" \
+            -H "Content-Type: application/json" \
+            -d "$payload"
+
+  request-terraform-approval-{{ env_name }}:
+    name: Request {{ env_name }} Terraform approval
+    needs: plan-{{ env_name }}
+    if: >-{% raw %}
+      (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.action == 'apply')) &&
+      needs.plan-{% endraw %}{{ env_name }}{% raw %}.outputs.exit-code == '2'{% endraw %}
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+    steps:
+      - name: Submit Terraform approval request
+        env:{% raw %}
+          COMMIT: ${{ needs.plan-{% endraw %}{{ env_name }}{% raw %}.outputs.commit }}
+          INFRA_TREE: ${{ needs.plan-{% endraw %}{{ env_name }}{% raw %}.outputs.infra-tree }}
+          STATE_LINEAGE: ${{ needs.plan-{% endraw %}{{ env_name }}{% raw %}.outputs.state-lineage }}
+          STATE_SERIAL: ${{ needs.plan-{% endraw %}{{ env_name }}{% raw %}.outputs.state-serial }}
+          STATE_SHA256: ${{ needs.plan-{% endraw %}{{ env_name }}{% raw %}.outputs.state-sha256 }}
+          PLAN_DIGEST: ${{ needs.plan-{% endraw %}{{ env_name }}{% raw %}.outputs.plan-digest }}
+          PLAN_RUN_ID: ${{ needs.plan-{% endraw %}{{ env_name }}{% raw %}.outputs.plan-run-id }}
+          PLAN_RUN_ATTEMPT: ${{ needs.plan-{% endraw %}{{ env_name }}{% raw %}.outputs.plan-run-attempt }}
+          PLAN_RUN_URL: ${{ needs.plan-{% endraw %}{{ env_name }}{% raw %}.outputs.plan-run-url }}
+          SUMMARY: ${{ needs.plan-{% endraw %}{{ env_name }}{% raw %}.outputs.summary }}{% endraw %}
+          ENVIRONMENT: {{ env_name | tojson }}
+          INFRA_PATH: {{ infra_path | tojson }}
+        run: |
+          set -euo pipefail
+          token_resp="$(curl --fail --silent --show-error \
+            -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
+            "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=https://release.intentional.foo")"
+          oidc_token="$(jq -er '.value' <<<"$token_resp")"
+          echo "::add-mask::$oidc_token"
+          approval_id="tf:${ENVIRONMENT}:${PLAN_RUN_ID}:${PLAN_RUN_ATTEMPT}"
+          payload="$(jq -nc \
+            --arg approval_id "$approval_id" \
+            --arg commit "$COMMIT" \
+            --arg environment "$ENVIRONMENT" \
+            --arg infra_path "$INFRA_PATH" \
+            --arg infra_tree "$INFRA_TREE" \
+            --arg state_lineage "$STATE_LINEAGE" \
+            --arg state_serial "$STATE_SERIAL" \
+            --arg state_sha256 "$STATE_SHA256" \
+            --arg plan_digest "$PLAN_DIGEST" \
+            --arg plan_run_id "$PLAN_RUN_ID" \
+            --arg plan_run_attempt "$PLAN_RUN_ATTEMPT" \
+            --arg plan_run_url "$PLAN_RUN_URL" \
+            --arg summary "$SUMMARY" \
+            '{approval_id: $approval_id, commit: $commit, environment: $environment, infra_path: $infra_path, infra_tree: $infra_tree, state_lineage: $state_lineage, state_serial: $state_serial, state_sha256: $state_sha256, plan_digest: $plan_digest, plan_run_id: $plan_run_id, plan_run_attempt: $plan_run_attempt, plan_run_url: $plan_run_url, summary: $summary}')"
+          curl --fail --silent --show-error --max-time 30 \
+            -X POST "https://release.intentional.foo/v1/terraform-approvals" \
+            -H "Authorization: Bearer ${oidc_token}" \
+            -H "Content-Type: application/json" \
+            -d "$payload"
+{%- if terraform_release_chain_gate %}
+
+  record-and-resume-{{ env_name }}:
+    name: Record zero-diff {{ env_name }} infrastructure
+    needs: [plan-{{ env_name }}, retire-superseded-approval-{{ env_name }}]
+    if: >-{% raw %}
+      (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.action == 'apply')) &&
+      needs.plan-{% endraw %}{{ env_name }}{% raw %}.outputs.exit-code == '0'{% endraw %}
+    concurrency:
+      group: terraform-{{ env_name }}
+      cancel-in-progress: false
+      queue: max
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: write
+    steps:
+      - uses: actions/checkout@{{ actions.checkout }}
+        with:{% raw %}
+          ref: ${{ needs.plan-{% endraw %}{{ env_name }}{% raw %}.outputs.commit }}{% endraw %}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Record zero-diff and resume stalled release
+        env:{% raw %}
+          GH_TOKEN: ${{ github.token }}
+          COMMIT: ${{ needs.plan-{% endraw %}{{ env_name }}{% raw %}.outputs.commit }}
+          EXPECTED_INFRA_OID: ${{ needs.plan-{% endraw %}{{ env_name }}{% raw %}.outputs.expected-infra-oid }}{% endraw %}
+          DEFAULT_BRANCH: {{ default_branch | tojson }}
+          ENVIRONMENT: {{ env_name | tojson }}
+          INFRA_PATH: {{ infra_path | tojson }}
+        run: |
+          set -euo pipefail
+          bash .github/actions/intentional-release/infra/record-applied.sh "$ENVIRONMENT" "$INFRA_PATH" "$COMMIT" \
+            --mode=zero-diff --expected-infra-oid="$EXPECTED_INFRA_OID"
+          bash .github/actions/intentional-release/infra/resume-stalled.sh "$ENVIRONMENT"
+{%- endif %}
+{%- else %}
+{%- if terraform_release_chain_gate %}
+
+  begin-apply-{{ env_name }}:
+    name: Acquire {{ env_name }} apply lease
+    needs: plan-{{ env_name }}
+    if: >-
+      {{ apply_trigger }} &&{% raw %}
+      needs.plan-{% endraw %}{{ env_name }}{% raw %}.outputs.exit-code == '2'{% endraw %}
+    concurrency:
+      group: terraform-{{ env_name }}
+      cancel-in-progress: false
+      queue: max
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: write
+    outputs:{% raw %}
+      proceed: ${{ steps.begin.outputs.proceed }}
+      lease-oid: ${{ steps.begin.outputs.lease-oid }}
+      lease-run-attempt: ${{ steps.attempt.outputs.lease-run-attempt }}{% endraw %}
+    steps:
+      - id: attempt
+        run: echo "lease-run-attempt=${GITHUB_RUN_ATTEMPT}" >>"$GITHUB_OUTPUT"
+      - uses: actions/checkout@{{ actions.checkout }}
+        with:{% raw %}
+          ref: ${{ needs.plan-{% endraw %}{{ env_name }}{% raw %}.outputs.commit }}{% endraw %}
+          fetch-depth: 0
+          persist-credentials: false
+      - id: begin
+        name: Acquire apply lease and check in-flight releases
+        env:{% raw %}
+          GH_TOKEN: ${{ github.token }}
+          COMMIT: ${{ needs.plan-{% endraw %}{{ env_name }}{% raw %}.outputs.commit }}{% endraw %}
+          DEFAULT_BRANCH: {{ default_branch | tojson }}
+          ENVIRONMENT: {{ env_name | tojson }}
+          INFRA_PATH: {{ infra_path | tojson }}
+        run: bash .github/actions/intentional-release/infra/begin-apply.sh "$ENVIRONMENT" "$INFRA_PATH" "$COMMIT" --ci
+{%- endif %}
+
+  apply-{{ env_name }}:
+    needs: {{ '[plan-' ~ env_name ~ ', begin-apply-' ~ env_name ~ ']' if terraform_release_chain_gate else ('plan-' ~ env_name) }}
+    if: >-
+      {{ apply_trigger }} &&{% raw %}
+      needs.plan-{% endraw %}{{ env_name }}{% raw %}.outputs.exit-code == '2'{% endraw %}{% if terraform_release_chain_gate %} && needs.begin-apply-{{ env_name }}.outputs.proceed == 'true'{% endif %}
+    concurrency:
+      group: terraform-{{ env_name }}
+      cancel-in-progress: false
+      queue: max
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/terraform-apply-{{ env_name }}.yml
+    with:{% raw %}
+      commit: ${{ needs.plan-{% endraw %}{{ env_name }}{% raw %}.outputs.commit }}
+      infra-tree: ${{ needs.plan-{% endraw %}{{ env_name }}{% raw %}.outputs.infra-tree }}
+      state-lineage: ${{ needs.plan-{% endraw %}{{ env_name }}{% raw %}.outputs.state-lineage }}
+      state-serial: ${{ needs.plan-{% endraw %}{{ env_name }}{% raw %}.outputs.state-serial }}
+      state-sha256: ${{ needs.plan-{% endraw %}{{ env_name }}{% raw %}.outputs.state-sha256 }}
+      plan-digest: ${{ needs.plan-{% endraw %}{{ env_name }}{% raw %}.outputs.plan-digest }}{% endraw %}
+{%- if terraform_release_chain_gate %}{% raw %}
+      lease-oid: ${{ needs.begin-apply-{% endraw %}{{ env_name }}{% raw %}.outputs.lease-oid }}{% endraw %}
+{%- endif %}
+{%- if terraform_release_chain_gate %}
+
+  record-and-resume-{{ env_name }}:
+    name: Record {{ env_name }} infrastructure outcome
+    needs: [plan-{{ env_name }}, begin-apply-{{ env_name }}, apply-{{ env_name }}]
+    if: >-{% raw %}
+      always() &&
+      (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.action == 'apply')) &&
+      (needs.plan-{% endraw %}{{ env_name }}{% raw %}.outputs.exit-code == '0' || needs.begin-apply-{% endraw %}{{ env_name }}{% raw %}.outputs.lease-oid != ''){% endraw %}
+    concurrency:
+      group: terraform-{{ env_name }}
+      cancel-in-progress: false
+      queue: max
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: write
+    steps:
+      - uses: actions/checkout@{{ actions.checkout }}
+        with:{% raw %}
+          ref: ${{ needs.plan-{% endraw %}{{ env_name }}{% raw %}.outputs.commit }}{% endraw %}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Record infrastructure marker, resume stalled release, and wake deferred pushes
+        env:{% raw %}
+          GH_TOKEN: ${{ github.token }}
+          COMMIT: ${{ needs.plan-{% endraw %}{{ env_name }}{% raw %}.outputs.commit }}
+          INFRA_TREE: ${{ needs.plan-{% endraw %}{{ env_name }}{% raw %}.outputs.infra-tree }}
+          PLAN_EXIT_CODE: ${{ needs.plan-{% endraw %}{{ env_name }}{% raw %}.outputs.exit-code }}
+          EXPECTED_INFRA_OID: ${{ needs.plan-{% endraw %}{{ env_name }}{% raw %}.outputs.expected-infra-oid }}
+          LEASE_OID: ${{ needs.begin-apply-{% endraw %}{{ env_name }}{% raw %}.outputs.lease-oid }}
+          LEASE_RUN_ATTEMPT: ${{ needs.begin-apply-{% endraw %}{{ env_name }}{% raw %}.outputs.lease-run-attempt }}
+          APPLY_RESULT: ${{ needs.apply-{% endraw %}{{ env_name }}{% raw %}.result }}
+          APPLY_RUN_ATTEMPT: ${{ needs.apply-{% endraw %}{{ env_name }}{% raw %}.outputs.apply-run-attempt }}
+          APPLY_STARTED: ${{ needs.apply-{% endraw %}{{ env_name }}{% raw %}.outputs.apply-started }}
+          APPLIED: ${{ needs.apply-{% endraw %}{{ env_name }}{% raw %}.outputs.applied }}
+          OUTCOME: ${{ needs.apply-{% endraw %}{{ env_name }}{% raw %}.outputs.outcome }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          REPOSITORY: ${{ github.repository }}
+          SERVER_URL: ${{ github.server_url }}{% endraw %}
+          DEFAULT_BRANCH: {{ default_branch | tojson }}
+          ENVIRONMENT: {{ env_name | tojson }}
+          INFRA_PATH: {{ infra_path | tojson }}
+        run: |
+          set -euo pipefail
+          rec_out="$RUNNER_TEMP/record.out"
+          : >"$rec_out"
+
+          if [[ "$PLAN_EXIT_CODE" == "0" ]]; then
+            GITHUB_OUTPUT="$rec_out" DEFAULT_BRANCH="$DEFAULT_BRANCH" \
+              bash .github/actions/intentional-release/infra/record-applied.sh "$ENVIRONMENT" "$INFRA_PATH" "$COMMIT" \
+              --mode=zero-diff --expected-infra-oid="$EXPECTED_INFRA_OID"
+            bash .github/actions/intentional-release/infra/resume-stalled.sh "$ENVIRONMENT"
+            exit 0
+          fi
+
+          mode="mark-failed"
+          if [[ "$APPLY_RESULT" == "success" && "$APPLY_STARTED" == "true" && "$APPLIED" == "true" ]]; then
+            mode="applied"
+          elif [[ "$APPLY_RESULT" == "success" && "$APPLY_STARTED" == "false" && "$APPLY_RUN_ATTEMPT" == "$LEASE_RUN_ATTEMPT" ]]; then
+            mode="release-lease"
+          elif [[ "$APPLY_RESULT" == "skipped" || "$APPLY_RESULT" == "failure" ]]; then
+            # Positive non-start verification bound to lease-run-attempt and any later attempts.
+            non_start_ok=true
+            for ((att = LEASE_RUN_ATTEMPT; att <= RUN_ATTEMPT; att++)); do
+              jobs_json="$(gh api --paginate "repos/${REPOSITORY}/actions/runs/${RUN_ID}/attempts/${att}/jobs?per_page=100" | jq -sc '{jobs: [.[].jobs[]]}')" || { non_start_ok=false; break; }
+              exec_steps="$(jq --arg env "$ENVIRONMENT" '
+                [.jobs[] | select(.name | contains("Apply " + $env) or startswith("apply-" + $env)) | (.steps // [])[] | select(.status != null and .status != "queued")] | length
+              ' <<<"$jobs_json")"
+              if [[ "$exec_steps" != "0" ]]; then
+                non_start_ok=false
+                break
+              fi
+              if [[ "$att" == "$LEASE_RUN_ATTEMPT" && "$APPLY_RESULT" == "skipped" ]]; then
+                skipped_ok="$(jq --arg env "$ENVIRONMENT" '
+                  [.jobs[] | select(.name | contains("Apply " + $env) or startswith("apply-" + $env)) | select(.conclusion == "skipped")] | length > 0
+                ' <<<"$jobs_json")"
+                if [[ "$skipped_ok" != "true" ]]; then
+                  non_start_ok=false
+                  break
+                fi
+              fi
+            done
+            if [[ "$non_start_ok" == "true" && "$APPLY_RESULT" == "failure" ]]; then
+              approvals_json="$(gh api "repos/${REPOSITORY}/actions/runs/${RUN_ID}/approvals")" || non_start_ok=false
+              if [[ "$non_start_ok" == "true" ]]; then
+                rejected="$(jq --arg env "terraform-${ENVIRONMENT}" '
+                  [.[] | select(.state == "rejected" and ([.environments[].name] | index($env) != null))] | length > 0
+                ' <<<"$approvals_json")"
+                [[ "$rejected" == "true" ]] || non_start_ok=false
+              fi
+            fi
+            if [[ "$non_start_ok" == "true" ]]; then
+              mode="release-lease"
+            fi
+          fi
+
+          GITHUB_OUTPUT="$rec_out" DEFAULT_BRANCH="$DEFAULT_BRANCH" \
+            bash .github/actions/intentional-release/infra/record-applied.sh "$ENVIRONMENT" "$INFRA_PATH" "$COMMIT" \
+            --mode="$mode" --lease-oid "$LEASE_OID"
+
+          if grep -qx 'lease-cleared=true' "$rec_out"; then
+            bash .github/actions/intentional-release/infra/resume-stalled.sh "$ENVIRONMENT"
+            # Wake contending deferred push if a newer default-branch infra tree is pending
+            # and no conflicting in-flight or untagged landed release holds a different tree.
+{%- if not auto_apply_on_push %}
+            # For manual-only pre-production environments, apply_manual_staging=false allows a
+            # fresh zero-diff plan to record its marker without ever triggering an automated apply.
+{%- endif %}
+            # shellcheck source=/dev/null
+            source .github/actions/intentional-release/infra/common.sh
+            if [[ -z "$(remote_oid infra_git_remote "refs/intentional-release/infra-applying/${ENVIRONMENT}")" ]]; then
+              infra_git_remote fetch --quiet --no-tags origin "refs/heads/${DEFAULT_BRANCH}" >/dev/null
+              default_tree="$(git rev-parse "FETCH_HEAD:${INFRA_PATH}" 2>/dev/null || true)"
+              applied_tree=""
+              if [[ -n "$(remote_oid infra_git_remote "refs/intentional-release/infra/${ENVIRONMENT}")" ]]; then
+                infra_git_remote fetch --quiet --no-tags origin "refs/intentional-release/infra/${ENVIRONMENT}"
+                applied_tree="$(infra_ref_field FETCH_HEAD tree)"
+              fi
+              release_conflict=false
+              conflict_line="$(infra_detect_release "$DEFAULT_BRANCH")"
+              if [[ -n "$conflict_line" ]]; then
+                read -r rel_commit _rel_kind <<<"$conflict_line"
+                rel_tree="$(infra_tree_at_commit "$rel_commit" "$INFRA_PATH" || true)"
+                if [[ "$rel_tree" != "$default_tree" ]]; then
+                  release_conflict=true
+                fi
+              fi
+              if [[ "$release_conflict" == "false" && -n "$default_tree" && "$default_tree" != "$applied_tree" ]]; then
+                if [[ "$mode" != "release-lease" || "$default_tree" != "$INFRA_TREE" ]]; then
+                  gh api --method POST "repos/${REPOSITORY}/actions/workflows/terraform.yml/dispatches" \
+                    -f ref="$DEFAULT_BRANCH" -f "inputs[environment]=${ENVIRONMENT}" -f "inputs[action]=apply"{% if not auto_apply_on_push %} -f "inputs[apply_manual_staging]=false"{% endif %} || true
+                fi
+              fi
+            fi
+          fi
+
+          if [[ "$OUTCOME" == "drift-aborted" ]]; then
+            echo "::error::Apply aborted due to state or plan drift before cloud mutation."
+            exit 1
+          fi
+{%- endif %}
+{%- endif %}
+{%- endfor %}

@@ -1,0 +1,311 @@
+name: wyrd-release
+version: "0.1.0"
+description: >-
+  Modular Wyrd Company sidecar template composing with wyrd-company/intentional-release's release-chain template: Terraform CI/state wiring, Homebrew tap formula generation, repo.wyrd.foo Linux package submission, and wyrd.foo / dedicated Astro product-site release hooks.
+
+schemas: schemas
+
+static:
+  - ".github/actions/*/*.py"
+
+data:
+  terraform_default_version: "1.17.3"
+  actions:
+    checkout: "3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1"
+    upload-artifact: "cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2"
+    setup-terraform: "dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1"
+    azure-login: "dd104cccd42cbd608de2c6d3d0c5822097a29b4e # v3.1.1"
+    repo-wyrd-foo-submit: "wyrd-company/repo.wyrd.foo/.github/actions/submit-linux-packages@7c0add64316c1a3f266adb9369ad9120b5ec851d"
+  workflows:
+    wyrd-foo-publish-docs: "wyrd-company/wyrd.foo/.github/workflows/publish-docs.yml@1ad6834bdcfe7826301de638394e48d861f05de3"
+  site_publishers:
+    intentional.foo: "wyrd-company/intentional.foo/.github/workflows/publish-release.yml@f982c978bc2b0dc8176baaf88f7a92d08e1b4822"
+
+interview:
+  - id: parts
+    type: multiselect
+    parts: true
+    prompt: Which Wyrd release sidecar parts should this repository adopt?
+    description: >-
+      Select one or more parts with --with <part>: terraform (Azure OIDC + Key Vault Terraform CI workflows and backend), homebrew (wyrd-company/homebrew-tools formula generator), repo-wyrd-foo (Linux package submission wrapper), and docs-hooks (wyrd.foo and optional dedicated product-site release hooks).
+    options: [terraform, homebrew, repo-wyrd-foo, docs-hooks]
+    default: []
+  - flow: stop
+    label: Select at least one part (--with terraform, homebrew, repo-wyrd-foo, or docs-hooks).
+    when: parts | length == 0
+
+  - id: release_model
+    type: document
+    prompt: Intentional release model
+    description: >-
+      Reads .intentional/release-model.json when homebrew, repo-wyrd-foo, or docs-hooks is selected. Skipped for standalone Terraform-first adoption before Intentional is initialized.
+    schema: https://intentional.foo/schemas/release-model/1
+    input: .intentional/release-model.json
+    when: "'homebrew' in parts or 'repo-wyrd-foo' in parts or 'docs-hooks' in parts"
+  - id: release_units
+    computed: "release_model.release_units | list if release_model else []"
+
+  - group: terraform
+    when: "'terraform' in parts"
+    nodes:
+      - id: default_branch
+        type: text
+        prompt: Which is the repository's default branch?
+        default: main
+        required: true
+        validate:
+          regex: '^[A-Za-z0-9._/-]+$'
+          max: 128
+      - id: has_release_chain_plan
+        type: confirm
+        prompt: Does this repository already have .github/intentional/plan.json from release-chain?
+        description: >-
+          Defaults to false when only the terraform part is selected (supporting standalone Terraform-first adoption before release-chain) and true when paired with other parts.
+        default: "'homebrew' in parts or 'repo-wyrd-foo' in parts or 'docs-hooks' in parts"
+      - id: release_plan
+        type: document
+        prompt: Intentional Release standalone plan
+        schema: https://wyrd.foo/schemas/wyrd-release/plan-data/1
+        input: .github/intentional/plan.json
+        when: has_release_chain_plan
+      - id: has_release_chain_infra_helpers
+        type: confirm
+        prompt: Did release-chain render .github/actions/intentional-release/infra/ (infra_gate enabled)?
+        description: >-
+          Answer Yes only when release-chain was rendered with infra_gate: true so .github/actions/intentional-release/infra/{common,begin-apply,check-in-flight,record-applied,resume-stalled}.sh exist in this repository. Defaults to false because release-chain defaults infra_gate to false even for deployable plans.
+        default: false
+        when: "has_release_chain_plan and (release_plan.deploy is defined and release_plan.deploy is mapping)"
+      - id: terraform_release_chain_gate
+        type: confirm
+        prompt: Integrate Terraform workflows with release-chain's pre-deploy infrastructure stall gate?
+        description: >-
+          Defaults to true only when .github/intentional/plan.json configures a deploy target AND release-chain rendered .github/actions/intentional-release/infra/ (has_release_chain_infra_helpers: true). Keep false for standalone Terraform-first, publish-only, or release-chain repositories with infra_gate disabled.
+        default: "has_release_chain_plan and (release_plan.deploy is defined and release_plan.deploy is mapping) and has_release_chain_infra_helpers"
+      - flow: stop
+        label: "terraform_release_chain_gate requires both a deployable release-chain plan and release-chain's infrastructure helpers (.github/actions/intentional-release/infra/, rendered when release-chain has infra_gate: true). Enable infra_gate in release-chain first (and set has_release_chain_infra_helpers: true), or set terraform_release_chain_gate: false."
+        when: "terraform_release_chain_gate and (not has_release_chain_plan or not (release_plan.deploy is defined and release_plan.deploy is mapping) or not has_release_chain_infra_helpers)"
+      - id: infra_path
+        type: text
+        prompt: Which directory holds the Terraform configuration, relative to the repository root?
+        default: infra
+        required: true
+        validate:
+          regex: '^(?:[^/\\\x00-\x1f]+/)*[^/\\\x00-\x1f]+$'
+      - flow: stop
+        label: Use a repository-relative infra_path without dot, parent, or drive-letter components.
+        when: "'.' in infra_path | split('/') or '..' in infra_path | split('/') or ':' in infra_path | split('/') | first"
+      - id: terraform_environments
+        type: text
+        prompt: Which Terraform environments should be managed, in deployment order (production destination last)?
+        description: >-
+          Space-separated environment names (for example 'staging production' for Cloudflare Workers or 'github-pages' for GitHub Pages). The final or sole environment is treated as the production destination requiring human approval.
+        default: "{{ release_plan.environments | join(' ') if has_release_chain_plan and release_plan and (release_plan.environments | default([], true) | length > 0) else 'staging production' }}"
+        required: true
+        validate:
+          regex: '^[a-z][a-z0-9-]{0,62}(?: [a-z][a-z0-9-]{0,62})*$'
+      - flow: stop
+        label: Name each Terraform environment only once.
+        when: terraform_environments | split(' ') | unique | list | length != terraform_environments | split(' ') | list | length
+      - flow: stop
+        label: "The environment name 'plan' is reserved for the read-only terraform-plan identity and environment."
+        when: "'plan' in terraform_environments | split(' ') | list"
+      - id: terraform_version
+        type: text
+        prompt: Which Terraform CLI version should CI run?
+        default: "{{ terraform_default_version }}"
+        required: true
+        validate:
+          regex: '^[0-9]+\.[0-9]+\.[0-9]+$'
+      - id: terraform_auto_apply_staging
+        type: confirm
+        prompt: Automatically apply pre-production environments on default-branch pushes?
+        default: true
+      - id: terraform_use_github_environments
+        type: confirm
+        prompt: Use GitHub Environments for Terraform identities and variables?
+        description: >-
+          Answer Yes for Public repositories and Private repositories on GitHub Pro, Team, or Enterprise Cloud (Mode A). Answer No for Private repositories on GitHub Free where GitHub Environments are unavailable (Mode B; requires service-backed production approval, which is gated until wyrd-company/intentional-release#250 ships /v1/terraform-approvals*).
+        default: true
+      - id: terraform_production_approval_path
+        type: select
+        prompt: How is production Terraform apply approved?
+        description: >-
+          Choose github-environment for Public and GitHub Enterprise Cloud repositories (enforcing required reviewers with can_admins_bypass: false on terraform-<prod_env>). The service option (for Private GitHub Free, Pro, or Team repositories) is not yet usable in production until wyrd-company/intentional-release#250 lands /v1/terraform-approvals*.
+        options: [github-environment, service]
+        default: github-environment
+        when: terraform_use_github_environments
+      - id: terraform_allow_unreleased_service_approval
+        type: confirm
+        prompt: Render preview service-backed Terraform approval workflows even though /v1/terraform-approvals* is not yet live (wyrd-company/intentional-release#250)?
+        description: >-
+          Leave No for real repositories. Answering Yes is only for pre-release testing before wyrd-company/intentional-release#250 ships the /v1/terraform-approvals* endpoints in https://release.intentional.foo.
+        default: false
+        when: "not terraform_use_github_environments or terraform_production_approval_path == 'service'"
+      - flow: stop
+        label: "Service-backed Terraform production approval (and private GitHub Free Mode B) is not yet available until wyrd-company/intentional-release#250 ships /v1/terraform-approvals*. Use github-environment on public or Enterprise Cloud repositories, or wait for #250."
+        when: "(not terraform_use_github_environments or terraform_production_approval_path == 'service') and not terraform_allow_unreleased_service_approval"
+      - id: terraform_manage_backend
+        type: confirm
+        prompt: Render and manage infra/backend.tf for Wyrd's Azure OIDC azurerm backend?
+        default: true
+      - id: terraform_state_container_prefix
+        type: text
+        prompt: Azure Blob state container prefix (each environment uses <prefix>-<env>)?
+        description: >-
+          Include a repository-unique slug (passed to scripts/bootstrap-terraform-repo.sh --state-container-prefix so rendered workflows and Azure state containers always agree; bootstrap rejects reusing a container owned by another repository ID).
+        default: tfstate-app
+        required: true
+        validate:
+          regex: '^[a-z0-9](?:[a-z0-9-]{1,48}[a-z0-9])?$'
+
+  - id: terraform_env_list
+    computed: "terraform_environments | split(' ') | list if 'terraform' in parts else []"
+  - id: terraform_prod_env
+    computed: "terraform_env_list | last if terraform_env_list | length > 0 else ''"
+  - id: terraform_pre_prod_envs
+    computed: "terraform_env_list[:-1] if terraform_env_list | length > 1 else []"
+  - id: effective_terraform_approval_path
+    computed: "(terraform_production_approval_path if terraform_use_github_environments else 'service') if 'terraform' in parts else ''"
+
+  - group: homebrew
+    when: "'homebrew' in parts"
+    nodes:
+      - id: homebrew_formula_name
+        type: text
+        prompt: Homebrew formula name (lowercase, e.g. intentional)?
+        default: "{{ release_units[0] }}"
+        required: true
+        validate:
+          regex: '^[a-z0-9][a-z0-9._-]*$'
+      - id: homebrew_description
+        type: text
+        prompt: One-line Homebrew formula description (desc)?
+        required: true
+      - id: homebrew_homepage
+        type: text
+        prompt: Homebrew formula homepage URL?
+        required: true
+        validate:
+          regex: '^https://\S+$'
+      - id: homebrew_license
+        type: text
+        prompt: SPDX license identifier for the Homebrew formula?
+        default: MIT
+        required: true
+      - id: homebrew_source
+        type: select
+        prompt: Where does the Homebrew formula download its release package?
+        options: [github-release, npm]
+        default: github-release
+      - id: homebrew_binary
+        type: text
+        prompt: Installed executable binary name?
+        default: "{{ homebrew_formula_name }}"
+        required: true
+      - id: homebrew_archive_prefix
+        type: text
+        prompt: Archive filename prefix in GitHub Release SHA256SUMS (e.g. intentional)?
+        default: "{{ homebrew_formula_name }}"
+        required: true
+        when: homebrew_source == 'github-release'
+      - id: homebrew_npm_package
+        type: text
+        prompt: npm package name installed by the formula (e.g. @wyrd-company/tool)?
+        required: true
+        when: homebrew_source == 'npm'
+      - id: homebrew_test_command
+        type: text
+        prompt: Shell command run inside the Homebrew formula test block?
+        default: "{{ homebrew_binary }} --version"
+        required: true
+
+  - group: docs_hooks
+    when: "'docs-hooks' in parts"
+    nodes:
+      - id: docs_dedicated_site
+        type: confirm
+        prompt: Also render publish-site.yml for a dedicated Astro product site?
+        default: false
+      - id: docs_site_key
+        type: select
+        prompt: Which dedicated Wyrd Astro product site does this repository publish to?
+        options: [intentional.foo]
+        default: intentional.foo
+        when: docs_dedicated_site
+      - id: docs_site_component
+        type: text
+        prompt: Component slug passed to the site's publish-release.yml?
+        default: "{{ release_units[0] }}"
+        required: true
+        when: docs_dedicated_site
+        validate:
+          regex: '^[a-z0-9][a-z0-9._-]*$'
+      - id: docs_site_artifact_name
+        type: text
+        prompt: Actions artifact name uploaded by publish-site.yml?
+        default: "{{ docs_site_key | replace('.', '-') }}"
+        required: true
+        when: docs_dedicated_site
+        validate:
+          regex: '^[A-Za-z0-9][A-Za-z0-9._-]*$'
+      - id: docs_site_artifact_recipe
+        type: text
+        prompt: Composite action that builds the site release artifact?
+        default: ./.github/actions/build-site-artifact
+        required: true
+        when: docs_dedicated_site
+      - id: docs_site_app_client_id_secret
+        type: text
+        prompt: Secret name holding the product site's GitHub App Client ID?
+        default: INTENTIONAL_FOO_APP_CLIENT_ID
+        required: true
+        when: docs_dedicated_site
+        validate:
+          regex: '^[A-Z_][A-Z0-9_]*$'
+      - id: docs_site_app_private_key_secret
+        type: text
+        prompt: Secret name holding the product site's GitHub App Private Key?
+        default: INTENTIONAL_FOO_APP_PRIVATE_KEY
+        required: true
+        when: docs_dedicated_site
+        validate:
+          regex: '^[A-Z_][A-Z0-9_]*$'
+
+files:
+  - each: terraform_env_list as env_name
+    when: "'terraform' in parts"
+    source: support/terraform-apply-env.yml
+    path: ".github/workflows/terraform-apply-{{ env_name }}.yml"
+
+messages:
+  after-apply: |-
+    Commit the rendered Wyrd sidecar files. Then complete the one-time setup for your selected parts:
+    {%- if 'terraform' in parts %}
+    - Run wyrd-company/.github's bootstrap script once to provision Azure Blob state containers ({{ terraform_state_container_prefix }}-<env> with seeded empty v4 state), Entra Flexible FIC identities, dedicated read-only plan Key Vault + per-environment write Key Vaults, and initial non-secret variables (including TERRAFORM_STATE_RESOURCE_GROUP and TERRAFORM_STATE_STORAGE_ACCOUNT):
+      ./scripts/bootstrap-terraform-repo.sh --repo OWNER/REPO --environments "{{ terraform_environments }}" --state-container-prefix "{{ terraform_state_container_prefix }}" --use-environments={{ 'true' if terraform_use_github_environments else 'false' }} --approval-path={{ effective_terraform_approval_path }}{% if effective_terraform_approval_path == 'github-environment' %} --prod-reviewers <user-or-team>{% else %} --allow-unreleased-service-approval{% endif %}
+    {%- if effective_terraform_approval_path == 'github-environment' %}
+    - On a fresh github-environment repository, Pass 1 creates the environments, default-branch policy, and reviewers, then exits cleanly before creating Entra FICs so you can uncheck "Allow administrators to bypass configured protection rules" (can_admins_bypass: false) on terraform-{{ terraform_prod_env }} in GitHub Settings -> Environments and re-run the idempotent bootstrap script.
+    {%- else %}
+    - PREVIEW ONLY (blocked by wyrd-company/intentional-release#250): The /v1/terraform-approvals* endpoints in https://release.intentional.foo are not yet deployed, so production applies via terraform-apply.yml cannot execute until #250 lands and the Intentional Release GitHub App is installed on this repository.{% if not terraform_use_github_environments %} Note that on private GitHub Free repositories without enforced branch rulesets or environment reviewers, default-branch writers are trusted not to edit .github/workflows/terraform-apply-{{ terraform_prod_env }}.yml to skip the /claim check.{% endif %}
+    {%- endif %}
+    {%- if terraform_pre_prod_envs | length > 0 and not terraform_auto_apply_staging %}
+    - Pre-production Terraform applies ({{ terraform_pre_prod_envs | join(', ') }}) are manual-only: trigger Actions -> Terraform -> Run workflow with action=apply and apply_manual_staging=true (automated pushes and release wakeups never auto-apply pre-production changes).
+    {%- endif %}
+    {%- if terraform_release_chain_gate %}
+    - Configure release-chain with infra_gate: true, infra_path: {{ infra_path }}, and infra_workflow: terraform.yml so release-chain stalls deployments until Terraform applies and wakes deferred Terraform runs after releases end or are abandoned.
+    {%- else %}
+    - Running without release-chain's infrastructure gate helpers. Once this repository adopts release-chain with infra_gate: true, re-run toha apply gh:wyrd-company/.github#templates/wyrd-release . --update with has_release_chain_infra_helpers: true and terraform_release_chain_gate: true.
+    {%- endif %}
+    {%- endif %}
+    {%- if 'homebrew' in parts %}
+    - Configure release-chain with homebrew_tap: wyrd-company/homebrew-tools, homebrew_formula: Formula/{{ homebrew_formula_name }}.rb, and homebrew_formula_recipe: ./.github/actions/wyrd-homebrew-formula. Ensure organization secret FORMULAE_PUBLISH_KEY (or FORMULAE_PUBLISH_TOKEN when the tap uses pull requests) is available.
+    {%- endif %}
+    {%- if 'repo-wyrd-foo' in parts %}
+    - Configure release-chain with linux_packages_apt_source: https://repo.wyrd.foo/apt stable main, linux_packages_apt_key: https://repo.wyrd.foo/pubkey.asc, linux_packages_rpm_repository: https://repo.wyrd.foo/wyrd.repo, linux_packages_submit_recipe: ./.github/actions/wyrd-submit-linux-packages, and linux_packages_secrets: REPO_WYRD_FOO_PUBLISHER_APP_ID,REPO_WYRD_FOO_PUBLISHER_PRIVATE_KEY. Register the product in wyrd-company/repo.wyrd.foo's config/products.json.
+    {%- endif %}
+    {%- if 'docs-hooks' in parts %}
+    - Register release-chain hook: wyrd-foo publish-wyrd-foo.yml {{ release_units[0] }} follows=github-release tag-input=ref secrets=WYRD_TOOLS_DOCS_PUBLISHER_APP_ID,WYRD_TOOLS_DOCS_PUBLISHER_PRIVATE_KEY
+    {%- if docs_dedicated_site %}
+    - Register dedicated site hook: site publish-site.yml {{ release_units[0] }} follows=github-release tag-input=ref secrets={{ docs_site_app_client_id_secret }},{{ docs_site_app_private_key_secret }}
+    {%- endif %}
+    {%- endif %}

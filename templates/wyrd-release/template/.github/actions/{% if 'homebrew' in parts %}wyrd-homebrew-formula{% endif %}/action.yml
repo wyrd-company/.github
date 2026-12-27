@@ -1,0 +1,45 @@
+# Rendered by wyrd-company/.github#templates/wyrd-release (part: homebrew).
+name: Generate Wyrd Homebrew formula
+description: Generates a Ruby Formula file for wyrd-company/homebrew-tools from staged SHA256SUMS or npm metadata.
+
+inputs:
+  release:
+    description: Staging GitHub Release tag (for example package@1.2.3)
+    required: true
+  version:
+    description: Bare release unit version (for example 1.2.3)
+    required: true
+  files-directory:
+    description: Directory holding staged GitHub Release files and SHA256SUMS
+    required: false
+    default: ""
+  npm-directory:
+    description: Directory holding staged npm tarballs and intentional-release-npm.json
+    required: false
+    default: ""
+  output:
+    description: Path to write the generated Ruby Formula
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Generate Homebrew formula
+      shell: bash
+      env:{% raw %}
+        RELEASE: ${{ inputs.release }}
+        VERSION: ${{ inputs.version }}
+        FILES_DIRECTORY: ${{ inputs.files-directory }}
+        NPM_DIRECTORY: ${{ inputs.npm-directory }}
+        OUTPUT: ${{ inputs.output }}
+        GITHUB_REPOSITORY: ${{ github.repository }}{% endraw %}
+        FORMULA_NAME: {{ homebrew_formula_name | tojson }}
+        FORMULA_DESC: {{ homebrew_description | tojson }}
+        FORMULA_HOMEPAGE: {{ homebrew_homepage | tojson }}
+        FORMULA_LICENSE: {{ homebrew_license | tojson }}
+        FORMULA_SOURCE: {{ homebrew_source | tojson }}
+        FORMULA_BINARY: {{ homebrew_binary | tojson }}
+        FORMULA_ARCHIVE_PREFIX: {{ (homebrew_archive_prefix | default('', true)) | tojson }}
+        FORMULA_NPM_PACKAGE: {{ (homebrew_npm_package | default('', true)) | tojson }}
+        FORMULA_TEST_COMMAND: {{ homebrew_test_command | tojson }}
+      run: python3 "$GITHUB_ACTION_PATH/generate.py"

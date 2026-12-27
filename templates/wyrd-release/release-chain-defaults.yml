@@ -1,0 +1,20 @@
+# Standard Wyrd Company answers for wyrd-company/intentional-release#templates/release-chain
+# when paired with wyrd-company/.github#templates/wyrd-release.
+release_chain_defaults:
+  homebrew:
+    homebrew_tap: wyrd-company/homebrew-tools
+    homebrew_formula: "Formula/<name>.rb"
+    homebrew_formula_recipe: ./.github/actions/wyrd-homebrew-formula
+  repo_wyrd_foo:
+    linux_packages_apt_source: "https://repo.wyrd.foo/apt stable main"
+    linux_packages_apt_key: "https://repo.wyrd.foo/pubkey.asc"
+    linux_packages_rpm_repository: "https://repo.wyrd.foo/wyrd.repo"
+    linux_packages_submit_recipe: ./.github/actions/wyrd-submit-linux-packages
+    linux_packages_secrets: "REPO_WYRD_FOO_PUBLISHER_APP_ID,REPO_WYRD_FOO_PUBLISHER_PRIVATE_KEY"
+  docs_hooks:
+    wyrd_foo_hook: "wyrd-foo publish-wyrd-foo.yml <unit> follows=github-release tag-input=ref secrets=WYRD_TOOLS_DOCS_PUBLISHER_APP_ID,WYRD_TOOLS_DOCS_PUBLISHER_PRIVATE_KEY"
+    dedicated_site_hook: "site publish-site.yml <unit> follows=github-release tag-input=ref secrets=<SITE_APP_CLIENT_ID>,<SITE_APP_PRIVATE_KEY>"
+  terraform:
+    infra_gate: true
+    infra_path: infra
+    infra_workflow: terraform.yml
