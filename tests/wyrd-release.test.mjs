@@ -561,21 +561,27 @@ test('Review Round 1 guards: reserved plan env, service gate (#250), staging aut
       tf,
       /apply-staging:\n[\s\S]*?if: >-\n\s+\(github\.event_name == 'workflow_dispatch' && inputs\.action == 'apply' && inputs\.apply_manual_staging == true\) &&/,
     );
-    // Staging recorder records zero-diff and resumes stalled releases, but NEVER dispatches automated terraform.yml wakeups
+    // Staging recorder records zero-diff, resumes stalled releases, and dispatches a safe
+    // apply_manual_staging=false wakeup so overlapping zero-diff pushes can re-plan & record
+    // without ever authorizing an automated staging apply
     const stagingRecIdx = tf.indexOf('  record-and-resume-staging:');
     const prodPlanIdx = tf.indexOf('  plan-production:');
     assert.ok(stagingRecIdx > 0 && prodPlanIdx > stagingRecIdx);
     const stagingRecBlock = tf.slice(stagingRecIdx, prodPlanIdx);
     assert.match(stagingRecBlock, /--mode=zero-diff --expected-infra-oid="\$EXPECTED_INFRA_OID"/);
     assert.match(stagingRecBlock, /resume-stalled\.sh "\$ENVIRONMENT"/);
-    assert.doesNotMatch(stagingRecBlock, /workflows\/terraform\.yml\/dispatches/);
-    // Production keeps its standard trigger and recorder wakeup (scoped to production)
+    assert.match(
+      stagingRecBlock,
+      /workflows\/terraform\.yml\/dispatches" \\\n\s+-f ref="\$DEFAULT_BRANCH" -f "inputs\[environment\]=\$\{ENVIRONMENT\}" -f "inputs\[action\]=apply" -f "inputs\[apply_manual_staging\]=false"/,
+    );
+    // Production keeps its standard trigger and recorder wakeup (scoped to production, without apply_manual_staging)
     assert.match(
       tf,
       /begin-apply-production:\n[\s\S]*?if: >-\n\s+\(github\.event_name == 'push' \|\| \(github\.event_name == 'workflow_dispatch' && inputs\.action == 'apply'\)\) &&/,
     );
     const prodRecBlock = tf.slice(tf.indexOf('  record-and-resume-production:'));
     assert.match(prodRecBlock, /workflows\/terraform\.yml\/dispatches/);
+    assert.doesNotMatch(prodRecBlock, /apply_manual_staging/);
     // 4) after-apply command passes --state-container-prefix matching rendered CONTAINER_PREFIX and documents manual staging
     const afterApply = JSON.parse(noAutoStaging.stdout).messages.join('\n');
     assert.match(afterApply, /--state-container-prefix "tfstate-manual-staging"/);
@@ -891,6 +897,266 @@ infra_detect_release() {
       },
     });
     assert.match(fs.readFileSync(dispatchLog, 'utf8'), /workflows\/terraform\.yml\/dispatches/);
+  } finally {
+    rendered.cleanup();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('manual-only staging preserves zero-diff overlap recovery without allowing automated staging applies', () => {
+  const rendered = renderWyrdRelease({
+    parts: ['terraform'],
+    planJson: WORKER_PLAN_JSON,
+    answers: {
+      default_branch: 'main',
+      has_release_chain_plan: true,
+      has_release_chain_infra_helpers: true,
+      terraform_release_chain_gate: true,
+      infra_path: 'infra',
+      terraform_environments: 'staging production',
+      terraform_version: '1.17.3',
+      terraform_auto_apply_staging: false,
+      terraform_use_github_environments: true,
+      terraform_production_approval_path: 'github-environment',
+      terraform_manage_backend: true,
+      terraform_state_container_prefix: 'tfstate-overlap-staging',
+    },
+  });
+  const tmp = makeTempDir('staging-overlap-');
+  try {
+    runActionlint(rendered.dir);
+    const tf = rendered.read('.github/workflows/terraform.yml');
+    const stagingRecIdx = tf.indexOf('  record-and-resume-staging:');
+    const prodPlanIdx = tf.indexOf('  plan-production:');
+    assert.ok(stagingRecIdx > 0 && prodPlanIdx > stagingRecIdx);
+    const stagingRecJob = tf.slice(stagingRecIdx, prodPlanIdx);
+    const runMarker = '        run: |\n';
+    const runStart = stagingRecJob.indexOf(runMarker);
+    assert.ok(runStart > 0);
+    const recorderScript = stagingRecJob
+      .slice(runStart + runMarker.length)
+      .split('\n')
+      .map((l) => l.replace(/^ {10}/, ''))
+      .join('\n');
+
+    const bare = path.join(tmp, 'origin.git');
+    const work = path.join(tmp, 'work');
+    const binDir = path.join(tmp, 'bin');
+    const runnerTemp = path.join(tmp, 'runner-temp');
+    fs.mkdirSync(binDir, { recursive: true });
+    fs.mkdirSync(runnerTemp, { recursive: true });
+    const gitEnv = {
+      ...process.env,
+      GIT_AUTHOR_NAME: 'Test',
+      GIT_AUTHOR_EMAIL: 'test@example.com',
+      GIT_COMMITTER_NAME: 'Test',
+      GIT_COMMITTER_EMAIL: 'test@example.com',
+    };
+    const git = (cwd, args) => execFileSync('git', args, { cwd, env: gitEnv, encoding: 'utf8' }).trim();
+    execFileSync('git', ['init', '--bare', '--initial-branch=main', bare], { env: gitEnv });
+    execFileSync('git', ['clone', '--quiet', bare, work], { env: gitEnv });
+
+    // Install minimal self-contained infra helpers modeling CAS expected-infra-oid, lease clearing, and gate check
+    const infraHelperDir = path.join(work, '.github', 'actions', 'intentional-release', 'infra');
+    fs.mkdirSync(infraHelperDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(infraHelperDir, 'common.sh'),
+      `#!/usr/bin/env bash
+infra_git_remote() { git "$@"; }
+remote_oid() { local fn="$1" ref="$2"; "$fn" ls-remote origin "$ref" | awk 'NR==1 { print $1 }'; }
+infra_ref_field() { git show --no-patch --format=%B "$1" | awk -v k="$2" 'index($0, k ": ") == 1 { print substr($0, length(k) + 3); exit }'; }
+infra_tree_at_commit() { git rev-parse --quiet --verify "$1:$2"; }
+infra_detect_release() { :; }
+`,
+      { mode: 0o755 },
+    );
+    fs.writeFileSync(
+      path.join(infraHelperDir, 'record-applied.sh'),
+      `#!/usr/bin/env bash
+set -euo pipefail
+env_name="$1"; infra_path="$2"; commit="$3"; shift 3
+mode=""; expected_oid=""; lease_oid=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --mode=*) mode="\${1#*=}"; shift ;;
+    --expected-infra-oid=*) expected_oid="\${1#*=}"; shift ;;
+    --lease-oid) lease_oid="$2"; shift 2 ;;
+    --lease-oid=*) lease_oid="\${1#*=}"; shift ;;
+    *) shift ;;
+  esac
+done
+tree="$(git rev-parse "\${commit}:\${infra_path}")"
+marker_ref="refs/intentional-release/infra/\${env_name}"
+lease_ref="refs/intentional-release/infra-applying/\${env_name}"
+live_marker="$(git ls-remote origin "$marker_ref" | awk 'NR==1 { print $1 }')"
+if [[ "$mode" == "zero-diff" ]]; then
+  if [[ "$live_marker" != "$expected_oid" ]]; then
+    echo "Refusing stale zero-diff recording: expected=\${expected_oid} live=\${live_marker}" >&2
+    exit 1
+  fi
+  empty_tree="$(git hash-object -t tree /dev/null)"
+  new_oid="$(printf 'commit: %s\\ntree: %s\\n' "$commit" "$tree" | git commit-tree "$empty_tree")"
+  git push --quiet --force-with-lease="\${marker_ref}:\${live_marker}" origin "\${new_oid}:\${marker_ref}"
+  exit 0
+fi
+if [[ "$mode" == "applied" ]]; then
+  live_lease="$(git ls-remote origin "$lease_ref" | awk 'NR==1 { print $1 }')"
+  [[ "$live_lease" == "$lease_oid" ]] || { echo "Lease mismatch" >&2; exit 1; }
+  empty_tree="$(git hash-object -t tree /dev/null)"
+  new_oid="$(printf 'commit: %s\\ntree: %s\\n' "$commit" "$tree" | git commit-tree "$empty_tree")"
+  git push --quiet --atomic --force-with-lease="\${marker_ref}:\${live_marker}" --force-with-lease="\${lease_ref}:\${lease_oid}" origin "\${new_oid}:\${marker_ref}" ":\${lease_ref}"
+  echo "lease-cleared=true" >>"\${GITHUB_OUTPUT:?}"
+  exit 0
+fi
+exit 1
+`,
+      { mode: 0o755 },
+    );
+    fs.writeFileSync(
+      path.join(infraHelperDir, 'resume-stalled.sh'),
+      `#!/usr/bin/env bash\necho "resume:$1" >> "\${RESUME_LOG:?}"\n`,
+      { mode: 0o755 },
+    );
+
+    // Commit 0: baseline infra v0, already recorded in refs/intentional-release/infra/staging
+    fs.mkdirSync(path.join(work, 'infra'), { recursive: true });
+    fs.writeFileSync(path.join(work, 'infra', 'main.tf'), 'resource "null_resource" "v0" {}\n');
+    git(work, ['add', '-A']);
+    git(work, ['commit', '-qm', 'infra v0']);
+    const c0 = git(work, ['rev-parse', 'HEAD']);
+    const c0Tree = git(work, ['rev-parse', `${c0}:infra`]);
+    const emptyTree = git(work, ['hash-object', '-t', 'tree', '/dev/null']);
+    const oldMarkerOid = execFileSync('git', ['commit-tree', emptyTree], {
+      cwd: work,
+      env: gitEnv,
+      input: `commit: ${c0}\ntree: ${c0Tree}\n`,
+      encoding: 'utf8',
+    }).trim();
+    git(work, ['push', '-u', 'origin', 'main']);
+    git(work, ['push', 'origin', `${oldMarkerOid}:refs/intentional-release/infra/staging`]);
+
+    // Commit A: attended staging infra change with an active apply lease
+    fs.writeFileSync(path.join(work, 'infra', 'main.tf'), 'resource "null_resource" "v1" {}\n');
+    git(work, ['add', 'infra/main.tf']);
+    git(work, ['commit', '-qm', 'infra v1 (attended A)']);
+    const commitA = git(work, ['rev-parse', 'HEAD']);
+    const treeA = git(work, ['rev-parse', `${commitA}:infra`]);
+    const leaseOidA = execFileSync('git', ['commit-tree', emptyTree], {
+      cwd: work,
+      env: gitEnv,
+      input: `commit: ${commitA}\ntree: ${treeA}\nstate: applying\n`,
+      encoding: 'utf8',
+    }).trim();
+    git(work, ['push', 'origin', `${leaseOidA}:refs/intentional-release/infra-applying/staging`]);
+
+    // Commit B: comment-only Terraform change pushed while attended apply A is running
+    fs.writeFileSync(path.join(work, 'infra', 'main.tf'), '# comment-only change B\nresource "null_resource" "v1" {}\n');
+    git(work, ['add', 'infra/main.tf']);
+    git(work, ['commit', '-qm', 'comment-only B']);
+    const commitB = git(work, ['rev-parse', 'HEAD']);
+    const treeB = git(work, ['rev-parse', `${commitB}:infra`]);
+    git(work, ['push', 'origin', 'main']);
+
+    const dispatchLog = path.join(tmp, 'dispatch.log');
+    const resumeLog = path.join(tmp, 'resume.log');
+    fs.writeFileSync(dispatchLog, '');
+    fs.writeFileSync(resumeLog, '');
+    fs.writeFileSync(
+      path.join(binDir, 'gh'),
+      `#!/usr/bin/env bash\necho "$*" >> ${JSON.stringify(dispatchLog)}\n`,
+      { mode: 0o755 },
+    );
+
+    const baseEnv = {
+      ...gitEnv,
+      PATH: `${binDir}:${process.env.PATH}`,
+      RUNNER_TEMP: runnerTemp,
+      RESUME_LOG: resumeLog,
+      GH_TOKEN: 'dummy',
+      DEFAULT_BRANCH: 'main',
+      ENVIRONMENT: 'staging',
+      INFRA_PATH: 'infra',
+      REPOSITORY: 'wyrd-company/demo',
+      SERVER_URL: 'https://github.com',
+      RUN_ID: '100',
+      RUN_ATTEMPT: '1',
+    };
+
+    // 1) Attended apply A's recorder runs: advances staging marker to A, clears lease,
+    // and dispatches a safe apply_manual_staging=false wakeup for newer tree B
+    execFileSync('bash', ['-euo', 'pipefail', '-c', recorderScript], {
+      cwd: work,
+      env: {
+        ...baseEnv,
+        COMMIT: commitA,
+        INFRA_TREE: treeA,
+        PLAN_EXIT_CODE: '2',
+        EXPECTED_INFRA_OID: oldMarkerOid,
+        LEASE_OID: leaseOidA,
+        LEASE_RUN_ATTEMPT: '1',
+        APPLY_RESULT: 'success',
+        APPLY_RUN_ATTEMPT: '1',
+        APPLY_STARTED: 'true',
+        APPLIED: 'true',
+        OUTCOME: 'applied',
+      },
+    });
+    const markerAfterA = git(work, ['ls-remote', 'origin', 'refs/intentional-release/infra/staging']).split(/\s+/)[0];
+    assert.notEqual(markerAfterA, oldMarkerOid, 'A must advance the staging marker');
+    const dispatches = fs.readFileSync(dispatchLog, 'utf8').trim();
+    assert.match(dispatches, /workflows\/terraform\.yml\/dispatches/);
+    assert.match(dispatches, /inputs\[environment\]=staging/);
+    assert.match(dispatches, /inputs\[action\]=apply/);
+    assert.match(dispatches, /inputs\[apply_manual_staging\]=false/);
+    assert.doesNotMatch(dispatches, /apply_manual_staging\]=true/);
+
+    // 2) Overlapping push B's original recorder captured stale oldMarkerOid -> fails closed with exit 1
+    assert.throws(
+      () =>
+        execFileSync('bash', ['-euo', 'pipefail', '-c', recorderScript], {
+          cwd: work,
+          env: {
+            ...baseEnv,
+            COMMIT: commitB,
+            INFRA_TREE: treeB,
+            PLAN_EXIT_CODE: '0',
+            EXPECTED_INFRA_OID: oldMarkerOid,
+            LEASE_OID: '',
+            LEASE_RUN_ATTEMPT: '',
+            APPLY_RESULT: 'skipped',
+            APPLY_RUN_ATTEMPT: '',
+            APPLY_STARTED: '',
+            APPLIED: '',
+            OUTCOME: '',
+          },
+          stdio: ['ignore', 'pipe', 'pipe'],
+        }),
+      /Refusing stale zero-diff recording/,
+    );
+
+    // 3) Woken run (apply_manual_staging=false) re-plans B with zero diff & fresh markerAfterA ->
+    // records B's tree on refs/intentional-release/infra/staging and resumes stalled release
+    execFileSync('bash', ['-euo', 'pipefail', '-c', recorderScript], {
+      cwd: work,
+      env: {
+        ...baseEnv,
+        COMMIT: commitB,
+        INFRA_TREE: treeB,
+        PLAN_EXIT_CODE: '0',
+        EXPECTED_INFRA_OID: markerAfterA,
+        LEASE_OID: '',
+        LEASE_RUN_ATTEMPT: '',
+        APPLY_RESULT: 'skipped',
+        APPLY_RUN_ATTEMPT: '',
+        APPLY_STARTED: '',
+        APPLIED: '',
+        OUTCOME: '',
+      },
+    });
+    git(work, ['fetch', '--quiet', 'origin', 'refs/intentional-release/infra/staging']);
+    const recordedBody = git(work, ['show', '--no-patch', '--format=%B', 'FETCH_HEAD']);
+    assert.match(recordedBody, new RegExp(`tree: ${treeB}`));
+    assert.match(fs.readFileSync(resumeLog, 'utf8'), /resume:staging\nresume:staging/);
   } finally {
     rendered.cleanup();
     fs.rmSync(tmp, { recursive: true, force: true });

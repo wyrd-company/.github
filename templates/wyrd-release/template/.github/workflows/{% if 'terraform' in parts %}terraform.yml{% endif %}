@@ -370,13 +370,11 @@ jobs:
           ref: ${{ needs.plan-{% endraw %}{{ env_name }}{% raw %}.outputs.commit }}{% endraw %}
           fetch-depth: 0
           persist-credentials: false
-      - name: {{ 'Record infrastructure marker, resume stalled release, and wake deferred pushes' if auto_apply_on_push else 'Record infrastructure marker and resume stalled release' }}
+      - name: Record infrastructure marker, resume stalled release, and wake deferred pushes
         env:{% raw %}
           GH_TOKEN: ${{ github.token }}
-          COMMIT: ${{ needs.plan-{% endraw %}{{ env_name }}{% raw %}.outputs.commit }}{% endraw %}
-{%- if auto_apply_on_push %}{% raw %}
-          INFRA_TREE: ${{ needs.plan-{% endraw %}{{ env_name }}{% raw %}.outputs.infra-tree }}{% endraw %}
-{%- endif %}{% raw %}
+          COMMIT: ${{ needs.plan-{% endraw %}{{ env_name }}{% raw %}.outputs.commit }}
+          INFRA_TREE: ${{ needs.plan-{% endraw %}{{ env_name }}{% raw %}.outputs.infra-tree }}
           PLAN_EXIT_CODE: ${{ needs.plan-{% endraw %}{{ env_name }}{% raw %}.outputs.exit-code }}
           EXPECTED_INFRA_OID: ${{ needs.plan-{% endraw %}{{ env_name }}{% raw %}.outputs.expected-infra-oid }}
           LEASE_OID: ${{ needs.begin-apply-{% endraw %}{{ env_name }}{% raw %}.outputs.lease-oid }}
@@ -453,9 +451,12 @@ jobs:
 
           if grep -qx 'lease-cleared=true' "$rec_out"; then
             bash .github/actions/intentional-release/infra/resume-stalled.sh "$ENVIRONMENT"
-{%- if auto_apply_on_push %}
             # Wake contending deferred push if a newer default-branch infra tree is pending
             # and no conflicting in-flight or untagged landed release holds a different tree.
+{%- if not auto_apply_on_push %}
+            # For manual-only pre-production environments, apply_manual_staging=false allows a
+            # fresh zero-diff plan to record its marker without ever triggering an automated apply.
+{%- endif %}
             # shellcheck source=/dev/null
             source .github/actions/intentional-release/infra/common.sh
             if [[ -z "$(remote_oid infra_git_remote "refs/intentional-release/infra-applying/${ENVIRONMENT}")" ]]; then
@@ -478,11 +479,10 @@ jobs:
               if [[ "$release_conflict" == "false" && -n "$default_tree" && "$default_tree" != "$applied_tree" ]]; then
                 if [[ "$mode" != "release-lease" || "$default_tree" != "$INFRA_TREE" ]]; then
                   gh api --method POST "repos/${REPOSITORY}/actions/workflows/terraform.yml/dispatches" \
-                    -f ref="$DEFAULT_BRANCH" -f "inputs[environment]=${ENVIRONMENT}" -f "inputs[action]=apply" || true
+                    -f ref="$DEFAULT_BRANCH" -f "inputs[environment]=${ENVIRONMENT}" -f "inputs[action]=apply"{% if not auto_apply_on_push %} -f "inputs[apply_manual_staging]=false"{% endif %} || true
                 fi
               fi
             fi
-{%- endif %}
           fi
 
           if [[ "$OUTCOME" == "drift-aborted" ]]; then
