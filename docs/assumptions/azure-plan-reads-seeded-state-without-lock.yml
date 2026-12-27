@@ -4,7 +4,7 @@ relationships:
     - terraform-execution
     - wyrd-release-sidecars
 description: >-
-  Once `wyrd-infrastructure` (or the foundation bootstrap) seeds a valid empty Terraform v4 `terraform.tfstate` blob inside `tfstate-<repo-slug>-<environment>`, Terraform's `azurerm` backend with `use_oidc = true` and `use_azuread_auth = true` runs `terraform init`, `terraform state pull`, and `terraform plan -lock=false -detailed-exitcode` cleanly using only `Storage Blob Data Reader` without issuing any blob write or lease request.
+  Once the `wyrd-company/.github` bootstrap script seeds a valid empty Terraform v4 `terraform.tfstate` blob inside `tfstate-<repo-slug>-<environment>`, Terraform's `azurerm` backend with `use_oidc = true` and `use_azuread_auth = true` runs `terraform init`, `terraform state pull`, and `terraform plan -lock=false -detailed-exitcode` cleanly using only `Storage Blob Data Reader` without issuing any blob write or lease request.
 end-descendant-type: spike
 evidence:
   - >-
