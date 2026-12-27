@@ -520,7 +520,8 @@ test('Review Round 1 guards: reserved plan env, service gate (#250), staging aut
     }
   }
 
-  // 3) terraform_auto_apply_staging: false with gate enabled still records zero-diff for staging
+  // 3) terraform_auto_apply_staging: false with gate enabled skips push auto-apply,
+  // keeps manual workflow_dispatch (action=apply) leased apply route, and records zero-diff on push
   const noAutoStaging = renderWyrdRelease({
     parts: ['terraform'],
     planJson: WORKER_PLAN_JSON,
@@ -542,20 +543,242 @@ test('Review Round 1 guards: reserved plan env, service gate (#250), staging aut
     runActionlint(noAutoStaging.dir);
     const tf = noAutoStaging.read('.github/workflows/terraform.yml');
     const planExec = noAutoStaging.read('.github/workflows/terraform-plan-exec.yml');
-    assert.doesNotMatch(tf, /begin-apply-staging:/);
-    assert.doesNotMatch(tf, /apply-staging:/);
+    assert.match(
+      tf,
+      /begin-apply-staging:\n[\s\S]*?if: >-\n\s+\(github\.event_name == 'workflow_dispatch' && inputs\.action == 'apply'\) &&/,
+    );
+    assert.match(
+      tf,
+      /apply-staging:\n[\s\S]*?if: >-\n\s+\(github\.event_name == 'workflow_dispatch' && inputs\.action == 'apply'\) &&/,
+    );
     assert.match(tf, /record-and-resume-staging:/);
     assert.match(tf, /record-and-resume-staging:[\s\S]*?--mode=zero-diff --expected-infra-oid="\$EXPECTED_INFRA_OID"/);
     // 4) after-apply command passes --state-container-prefix matching rendered CONTAINER_PREFIX
     const afterApply = JSON.parse(noAutoStaging.stdout).messages.join('\n');
     assert.match(afterApply, /--state-container-prefix "tfstate-manual-staging"/);
     assert.match(planExec, /CONTAINER_PREFIX:\s*"tfstate-manual-staging"/);
-    // 5) wakeup uses infra_detect_release and compares release tree against default_tree
+    // 5) wakeup uses infra_detect_release without --depth=1 truncation and compares release tree against default_tree
     assert.match(tf, /source \.github\/actions\/intentional-release\/infra\/common\.sh/);
     assert.match(tf, /infra_detect_release "\$DEFAULT_BRANCH"/);
     assert.match(tf, /if \[\[ "\$rel_tree" != "\$default_tree" \]\]; then/);
+    assert.doesNotMatch(tf, /--depth=1/);
   } finally {
     noAutoStaging.cleanup();
+  }
+
+  // 6) Publish-only plan (no deploy target): default terraform_release_chain_gate is false, and forcing true stops cleanly
+  const publishOnlyPlan = { targets: {}, hooks: {}, workflows: {} };
+  const publishOnlyDefault = renderWyrdRelease({
+    parts: ['terraform', 'docs-hooks'],
+    releaseModel: WORKER_RELEASE_MODEL,
+    planJson: publishOnlyPlan,
+    answers: {
+      default_branch: 'main',
+      has_release_chain_plan: true,
+      infra_path: 'infra',
+      terraform_environments: 'staging production',
+      terraform_version: '1.17.3',
+      terraform_auto_apply_staging: true,
+      terraform_use_github_environments: true,
+      terraform_production_approval_path: 'github-environment',
+      terraform_manage_backend: true,
+      terraform_state_container_prefix: 'tfstate-pub-only',
+      docs_dedicated_site: false,
+    },
+  });
+  try {
+    runActionlint(publishOnlyDefault.dir);
+    const tf = publishOnlyDefault.read('.github/workflows/terraform.yml');
+    assert.doesNotMatch(tf, /begin-apply-/);
+    assert.doesNotMatch(tf, /record-and-resume-/);
+    assert.doesNotMatch(tf, /intentional-release\/infra/);
+  } finally {
+    publishOnlyDefault.cleanup();
+  }
+
+  const publishOnlyForcedGate = renderWyrdRelease({
+    parts: ['terraform', 'docs-hooks'],
+    releaseModel: WORKER_RELEASE_MODEL,
+    planJson: publishOnlyPlan,
+    answers: {
+      default_branch: 'main',
+      has_release_chain_plan: true,
+      terraform_release_chain_gate: true,
+      infra_path: 'infra',
+      terraform_environments: 'staging production',
+      terraform_version: '1.17.3',
+      terraform_auto_apply_staging: true,
+      terraform_use_github_environments: true,
+      terraform_production_approval_path: 'github-environment',
+      terraform_manage_backend: true,
+      terraform_state_container_prefix: 'tfstate-pub-only',
+      docs_dedicated_site: false,
+    },
+  });
+  try {
+    const resp = JSON.parse(publishOnlyForcedGate.stdout);
+    assert.equal(resp.status, 'ended');
+    assert.equal(resp.kind, 'stop');
+    assert.match(resp.label, /deploy target/);
+    assert.deepEqual(publishOnlyForcedGate.files, ['.github/intentional/plan.json', '.intentional/release-model.json']);
+  } finally {
+    publishOnlyForcedGate.cleanup();
+  }
+});
+
+test('recorder wakeup preserves full first-parent history to detect landed untagged releases and wakes same-tree active releases', () => {
+  // Render terraform.yml with gate enabled and verify the wakeup block against a real local Git repo
+  const rendered = renderWyrdRelease({
+    parts: ['terraform'],
+    planJson: WORKER_PLAN_JSON,
+    answers: {
+      default_branch: 'main',
+      has_release_chain_plan: true,
+      terraform_release_chain_gate: true,
+      infra_path: 'infra',
+      terraform_environments: 'staging production',
+      terraform_version: '1.17.3',
+      terraform_auto_apply_staging: true,
+      terraform_use_github_environments: true,
+      terraform_production_approval_path: 'github-environment',
+      terraform_manage_backend: true,
+      terraform_state_container_prefix: 'tfstate-wakeup-git',
+    },
+  });
+  const tmp = makeTempDir('wakeup-git-');
+  try {
+    const tf = rendered.read('.github/workflows/terraform.yml');
+    // Extract the exact wakeup snippet between `source .github/actions/intentional-release/infra/common.sh` and its closing `fi`
+    const startIdx = tf.indexOf('source .github/actions/intentional-release/infra/common.sh');
+    assert.ok(startIdx > 0, 'wakeup sources common.sh');
+    const tail = tf.slice(startIdx);
+    const endMarker = 'if [[ "$OUTCOME" == "drift-aborted" ]]; then';
+    const endIdx = tail.indexOf(endMarker);
+    assert.ok(endIdx > 0);
+    const wakeupBlock = tail
+      .slice(0, endIdx)
+      .split('\n')
+      .map((l) => l.replace(/^ {12}/, ''))
+      .join('\n')
+      .replace(/^\s*fi\s*$/m, (m) => m);
+    // Drop the outer `if grep -qx 'lease-cleared=true'` closing `fi` at the end
+    const wakeupLines = wakeupBlock.trimEnd().split('\n');
+    assert.equal(wakeupLines.at(-1).trim(), 'fi');
+    const innerWakeup = wakeupLines.slice(0, -1).join('\n');
+
+    const bare = path.join(tmp, 'origin.git');
+    const work = path.join(tmp, 'work');
+    const binDir = path.join(tmp, 'bin');
+    fs.mkdirSync(binDir, { recursive: true });
+    const gitEnv = {
+      ...process.env,
+      GIT_AUTHOR_NAME: 'Test',
+      GIT_AUTHOR_EMAIL: 'test@example.com',
+      GIT_COMMITTER_NAME: 'Test',
+      GIT_COMMITTER_EMAIL: 'test@example.com',
+    };
+    const git = (cwd, args) => execFileSync('git', args, { cwd, env: gitEnv, encoding: 'utf8' }).trim();
+    execFileSync('git', ['init', '--bare', '--initial-branch=main', bare], { env: gitEnv });
+    execFileSync('git', ['clone', '--quiet', bare, work], { env: gitEnv });
+
+    // Install minimal self-contained infra/common.sh implementing the exact infra_detect_release contract
+    const infraHelperDir = path.join(work, '.github', 'actions', 'intentional-release', 'infra');
+    fs.mkdirSync(infraHelperDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(infraHelperDir, 'common.sh'),
+      `#!/usr/bin/env bash
+infra_git_remote() { git "$@"; }
+remote_oid() { local fn="$1" ref="$2"; "$fn" ls-remote origin "$ref" | awk 'NR==1 { print $1 }'; }
+infra_ref_field() { git show --no-patch --format=%B "$1" | awk -v k="$2" 'index($0, k ": ") == 1 { print substr($0, length(k) + 3); exit }'; }
+infra_tree_at_commit() { git rev-parse --quiet --verify "$1:$2"; }
+infra_detect_release() {
+  local default_branch="$1" mark_oid
+  mark_oid="$(remote_oid infra_git_remote refs/heads/intentional-release/in-flight)"
+  if [[ -n "$mark_oid" ]]; then printf '%s in-flight\\n' "$mark_oid"; return 0; fi
+  infra_git_remote fetch --quiet --no-tags origin "refs/heads/$default_branch" >/dev/null
+  local tip candidate=""
+  tip="$(git rev-parse --quiet --verify FETCH_HEAD)"
+  while IFS= read -r commit; do
+    if git rev-parse --quiet --verify "\${commit}^1" >/dev/null 2>&1 && ! git diff --quiet "\${commit}^1" "$commit" -- CHANGELOG.md; then
+      candidate="$commit"; break
+    fi
+  done < <(git log --first-parent --diff-filter=D --format=%H --max-count=50 "$tip" -- .intentional/intents)
+  if [[ -n "$candidate" ]]; then printf '%s landed-untagged\\n' "$candidate"; fi
+}
+`,
+      { mode: 0o755 },
+    );
+
+    // Commit 0: initial intent + infra v1 + changelog
+    writeJson(path.join(work, '.intentional', 'release-model.json'), WORKER_RELEASE_MODEL);
+    fs.mkdirSync(path.join(work, '.intentional', 'intents'), { recursive: true });
+    fs.writeFileSync(path.join(work, '.intentional', 'intents', 'a.md'), 'intent a\n');
+    fs.writeFileSync(path.join(work, 'CHANGELOG.md'), '# Changelog\n');
+    fs.mkdirSync(path.join(work, 'infra'), { recursive: true });
+    fs.writeFileSync(path.join(work, 'infra', 'main.tf'), 'resource "null_resource" "v1" {}\n');
+    git(work, ['add', '-A']);
+    git(work, ['commit', '-qm', 'initial']);
+    git(work, ['push', '-u', 'origin', 'main']);
+
+    // Commit C1: landed untagged release (deletes intent, updates CHANGELOG.md, keeps infra v1)
+    fs.rmSync(path.join(work, '.intentional', 'intents', 'a.md'));
+    fs.writeFileSync(path.join(work, 'CHANGELOG.md'), '# Changelog\n\n## 1.0.0\n');
+    git(work, ['add', '-A']);
+    git(work, ['commit', '-qm', 'release 1.0.0']);
+    const c1 = git(work, ['rev-parse', 'HEAD']);
+    const c1Tree = git(work, ['rev-parse', `${c1}:infra`]);
+
+    // Commit C2: newer infra push on top of untagged release C1 (changes infra to v2)
+    fs.writeFileSync(path.join(work, 'infra', 'main.tf'), 'resource "null_resource" "v2" {}\n');
+    git(work, ['add', '-A']);
+    git(work, ['commit', '-qm', 'infra v2']);
+    const c2 = git(work, ['rev-parse', 'HEAD']);
+    git(work, ['push', 'origin', 'main']);
+
+    const dispatchLog = path.join(tmp, 'dispatch.log');
+    fs.writeFileSync(
+      path.join(binDir, 'gh'),
+      `#!/usr/bin/env bash\necho "$*" >> ${JSON.stringify(dispatchLog)}\n`,
+      { mode: 0o755 },
+    );
+
+    // Case 1: C1 is landed-untagged behind C2 with a DIFFERENT infra tree -> must NOT dispatch
+    fs.writeFileSync(dispatchLog, '');
+    execFileSync('bash', ['-euo', 'pipefail', '-c', innerWakeup], {
+      cwd: work,
+      env: {
+        ...gitEnv,
+        PATH: `${binDir}:${process.env.PATH}`,
+        ENVIRONMENT: 'staging',
+        DEFAULT_BRANCH: 'main',
+        INFRA_PATH: 'infra',
+        INFRA_TREE: c1Tree,
+        REPOSITORY: 'wyrd-company/demo',
+        mode: 'applied',
+      },
+    });
+    assert.equal(fs.readFileSync(dispatchLog, 'utf8').trim(), '', 'conflicting landed-untagged C1 behind C2 must suppress dispatch');
+
+    // Case 2: Active in-flight release carrying SAME tree (C2) -> MUST dispatch terraform.yml
+    git(work, ['push', 'origin', `${c2}:refs/heads/intentional-release/in-flight`]);
+    fs.writeFileSync(dispatchLog, '');
+    execFileSync('bash', ['-euo', 'pipefail', '-c', innerWakeup], {
+      cwd: work,
+      env: {
+        ...gitEnv,
+        PATH: `${binDir}:${process.env.PATH}`,
+        ENVIRONMENT: 'staging',
+        DEFAULT_BRANCH: 'main',
+        INFRA_PATH: 'infra',
+        INFRA_TREE: c1Tree,
+        REPOSITORY: 'wyrd-company/demo',
+        mode: 'applied',
+      },
+    });
+    assert.match(fs.readFileSync(dispatchLog, 'utf8'), /workflows\/terraform\.yml\/dispatches/);
+  } finally {
+    rendered.cleanup();
+    fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
 
@@ -889,6 +1112,29 @@ elif args[:3] == ["storage", "container", "exists"]:
     cname = args[args.index("--name") + 1]
     exists = cname in st.get("existing_containers", {})
     print("true" if exists else "false")
+elif args[:3] == ["storage", "container", "create"]:
+    cname = args[args.index("--name") + 1]
+    if cname in st.get("race_containers", {}):
+        if "--fail-on-exist" in args and not st.get("ignore_fail_on_exist", False):
+            print("ContainerAlreadyExists", file=sys.stderr)
+            sys.exit(1)
+        st.setdefault("existing_containers", {})[cname] = st["race_containers"][cname]
+        with open(state_file, "w") as f:
+            json.dump(st, f)
+        print(json.dumps({"created": False}))
+    else:
+        meta = {}
+        if "--metadata" in args:
+            idx = args.index("--metadata") + 1
+            while idx < len(args) and not args[idx].startswith("--"):
+                if "=" in args[idx]:
+                    k, v = args[idx].split("=", 1)
+                    meta[k] = v
+                idx += 1
+        st.setdefault("existing_containers", {})[cname] = meta
+        with open(state_file, "w") as f:
+            json.dump(st, f)
+        print(json.dumps({"created": True}))
 elif args[:4] == ["storage", "container", "metadata", "show"]:
     cname = args[args.index("--name") + 1]
     print(json.dumps(st.get("existing_containers", {}).get(cname, {})))
@@ -1226,7 +1472,7 @@ else:
   });
   try {
     assert.equal(stolenContainer.ok, false);
-    assert.match(stolenContainer.stderr, /already exists with wyrd_repo_id='1469812157'/);
+    assert.match(stolenContainer.stderr, /wyrd_repo_id='1469812157'/);
     // Must not grant RBAC on the colliding container
     assert.equal(
       stolenContainer.calls.filter(
@@ -1236,5 +1482,54 @@ else:
     );
   } finally {
     stolenContainer.cleanup();
+  }
+
+  // Case H: Concurrent creation race (exists=false, create returns created=false for foreign container)
+  // Must pass --fail-on-exist AND reject on post-create metadata check before seeding or Blob RBAC
+  for (const ignoreFailOnExist of [false, true]) {
+    const race = runMockBootstrap({
+      state: {
+        repo: 'other-org/race-app',
+        repo_id: 888888,
+        default_branch: 'main',
+        oidc: {
+          use_default: true,
+          use_immutable_subject: true,
+          sub_claim_prefix: 'repo:other-org@1/race-app@888888',
+        },
+        race_containers: {
+          'tfstate-race-staging': { wyrd_repo_id: '1469812157', wyrd_repo: 'wyrd-company/demo-app' },
+        },
+        ignore_fail_on_exist: ignoreFailOnExist,
+      },
+      args: [
+        '--repo',
+        'other-org/race-app',
+        '--environments',
+        'staging',
+        '--state-container-prefix',
+        'tfstate-race',
+        '--use-environments=false',
+        '--approval-path=service',
+        '--allow-unreleased-service-approval',
+      ],
+    });
+    try {
+      assert.equal(race.ok, false, `race (ignore_fail_on_exist=${ignoreFailOnExist}) must fail closed`);
+      const creates = race.calls.filter((c) => c.tool === 'az' && c.args.slice(0, 3).join(' ') === 'storage container create');
+      assert.ok(creates.some((c) => c.args.includes('--fail-on-exist')), 'must pass --fail-on-exist');
+      assert.equal(
+        race.calls.filter((c) => c.tool === 'az' && c.args.slice(0, 3).join(' ') === 'storage blob upload').length,
+        0,
+        'must NOT upload state blob into foreign container',
+      );
+      assert.equal(
+        race.calls.filter((c) => c.tool === 'az' && c.args.slice(0, 3).join(' ') === 'role assignment create' && c.args.some((a) => a.includes('tfstate-race-staging'))).length,
+        0,
+        'must NOT grant Blob RBAC on foreign container',
+      );
+    } finally {
+      race.cleanup();
+    }
   }
 });

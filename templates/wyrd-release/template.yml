@@ -72,8 +72,11 @@ interview:
         type: confirm
         prompt: Integrate Terraform workflows with release-chain's pre-deploy infrastructure stall gate?
         description: >-
-          Keep false for standalone Terraform-first repositories without release-chain; set true whenever release-chain enables infra_gate.
-        default: has_release_chain_plan
+          Defaults to true only when .github/intentional/plan.json configures a deploy target (release-chain renders .github/actions/intentional-release/infra/ only for deployable plans). Keep false for standalone Terraform-first or publish-only repositories.
+        default: "has_release_chain_plan and (release_plan.deploy is defined and release_plan.deploy is mapping)"
+      - flow: stop
+        label: "terraform_release_chain_gate requires a release-chain plan with a configured deploy target (release-chain only renders .github/actions/intentional-release/infra/ when plan.json has deploy). Set terraform_release_chain_gate: false for standalone or publish-only repositories."
+        when: "terraform_release_chain_gate and (not has_release_chain_plan or not (release_plan.deploy is defined and release_plan.deploy is mapping))"
       - id: infra_path
         type: text
         prompt: Which directory holds the Terraform configuration, relative to the repository root?

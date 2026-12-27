@@ -591,23 +591,26 @@ seed_empty_state_if_absent() {
     --name "$container" \
     --auth-mode login \
     --query exists -o tsv)"
-  if [[ "$container_exists" == "true" ]]; then
-    meta_json="$(az storage container metadata show \
-      --account-name "$STORAGE_ACCOUNT" \
-      --name "$container" \
-      --auth-mode login \
-      -o json)"
-    existing_owner="$(printf '%s' "$meta_json" | jq -r '.wyrd_repo_id // empty')"
-    if [[ "$existing_owner" != "$REPO_ID" ]]; then
-      die "State container ${container} already exists with wyrd_repo_id='${existing_owner:-<unset>}' (expected ${REPO_ID}); refusing to grant access or seed state."
-    fi
-  else
+  if [[ "$container_exists" != "true" ]]; then
     az storage container create \
       --account-name "$STORAGE_ACCOUNT" \
       --name "$container" \
+      --fail-on-exist \
       --metadata "wyrd_repo_id=${REPO_ID}" "wyrd_repo=${REPO}" \
       --auth-mode login \
       --output none
+  fi
+  # Always verify container ownership metadata after create-or-exists BEFORE
+  # seeding state or returning to grant Azure Blob RBAC, closing any race where
+  # a concurrent onboarding created the container first.
+  meta_json="$(az storage container metadata show \
+    --account-name "$STORAGE_ACCOUNT" \
+    --name "$container" \
+    --auth-mode login \
+    -o json)"
+  existing_owner="$(printf '%s' "$meta_json" | jq -r '.wyrd_repo_id // empty')"
+  if [[ "$existing_owner" != "$REPO_ID" ]]; then
+    die "State container ${container} is owned by wyrd_repo_id='${existing_owner:-<unset>}' (expected ${REPO_ID}); refusing to seed state or grant Blob RBAC."
   fi
 
   local exists

@@ -284,7 +284,7 @@ jobs:
             # shellcheck source=/dev/null
             source .github/actions/intentional-release/infra/common.sh
             if [[ -z "$(remote_oid infra_git_remote "refs/intentional-release/infra-applying/${ENVIRONMENT}")" ]]; then
-              infra_git_remote fetch --quiet --no-tags --depth=1 origin "refs/heads/${DEFAULT_BRANCH}"
+              infra_git_remote fetch --quiet --no-tags origin "refs/heads/${DEFAULT_BRANCH}" >/dev/null
               default_tree="$(git rev-parse "FETCH_HEAD:${INFRA_PATH}" 2>/dev/null || true)"
               applied_tree=""
               if [[ -n "$(remote_oid infra_git_remote "refs/intentional-release/infra/${ENVIRONMENT}")" ]]; then

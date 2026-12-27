@@ -118,7 +118,8 @@ jobs:
 {%- for env_name in terraform_env_list %}
 {%- set is_prod = (env_name == terraform_prod_env) %}
 {%- set is_service_prod = (is_prod and effective_terraform_approval_path == 'service') %}
-{%- set can_ci_apply = (is_prod and effective_terraform_approval_path == 'github-environment') or ((not is_prod) and terraform_auto_apply_staging) %}
+{%- set auto_apply_on_push = (is_prod and effective_terraform_approval_path == 'github-environment') or ((not is_prod) and terraform_auto_apply_staging) %}
+{%- set apply_trigger = "(github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.action == 'apply'))" if auto_apply_on_push else "(github.event_name == 'workflow_dispatch' && inputs.action == 'apply')" %}
 
   plan-{{ env_name }}:
     needs: {{ plan_needs }}
@@ -266,14 +267,14 @@ jobs:
             --mode=zero-diff --expected-infra-oid="$EXPECTED_INFRA_OID"
           bash .github/actions/intentional-release/infra/resume-stalled.sh "$ENVIRONMENT"
 {%- endif %}
-{%- elif can_ci_apply %}
+{%- else %}
 {%- if terraform_release_chain_gate %}
 
   begin-apply-{{ env_name }}:
     name: Acquire {{ env_name }} apply lease
     needs: plan-{{ env_name }}
-    if: >-{% raw %}
-      (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.action == 'apply')) &&
+    if: >-
+      {{ apply_trigger }} &&{% raw %}
       needs.plan-{% endraw %}{{ env_name }}{% raw %}.outputs.exit-code == '2'{% endraw %}
     concurrency:
       group: terraform-{{ env_name }}
@@ -308,8 +309,8 @@ jobs:
 
   apply-{{ env_name }}:
     needs: {{ '[plan-' ~ env_name ~ ', begin-apply-' ~ env_name ~ ']' if terraform_release_chain_gate else ('plan-' ~ env_name) }}
-    if: >-{% raw %}
-      (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.action == 'apply')) &&
+    if: >-
+      {{ apply_trigger }} &&{% raw %}
       needs.plan-{% endraw %}{{ env_name }}{% raw %}.outputs.exit-code == '2'{% endraw %}{% if terraform_release_chain_gate %} && needs.begin-apply-{{ env_name }}.outputs.proceed == 'true'{% endif %}
     concurrency:
       group: terraform-{{ env_name }}
@@ -438,7 +439,7 @@ jobs:
             # shellcheck source=/dev/null
             source .github/actions/intentional-release/infra/common.sh
             if [[ -z "$(remote_oid infra_git_remote "refs/intentional-release/infra-applying/${ENVIRONMENT}")" ]]; then
-              infra_git_remote fetch --quiet --no-tags --depth=1 origin "refs/heads/${DEFAULT_BRANCH}"
+              infra_git_remote fetch --quiet --no-tags origin "refs/heads/${DEFAULT_BRANCH}" >/dev/null
               default_tree="$(git rev-parse "FETCH_HEAD:${INFRA_PATH}" 2>/dev/null || true)"
               applied_tree=""
               if [[ -n "$(remote_oid infra_git_remote "refs/intentional-release/infra/${ENVIRONMENT}")" ]]; then
@@ -468,40 +469,5 @@ jobs:
             exit 1
           fi
 {%- endif %}
-{%- elif terraform_release_chain_gate %}
-
-  record-and-resume-{{ env_name }}:
-    name: Record {{ env_name }} zero-diff infrastructure
-    needs: plan-{{ env_name }}
-    if: >-{% raw %}
-      (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.action == 'apply')) &&
-      needs.plan-{% endraw %}{{ env_name }}{% raw %}.outputs.exit-code == '0'{% endraw %}
-    concurrency:
-      group: terraform-{{ env_name }}
-      cancel-in-progress: false
-      queue: max
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-      actions: write
-    steps:
-      - uses: actions/checkout@{{ actions.checkout }}
-        with:{% raw %}
-          ref: ${{ needs.plan-{% endraw %}{{ env_name }}{% raw %}.outputs.commit }}{% endraw %}
-          fetch-depth: 0
-          persist-credentials: false
-      - name: Record zero-diff and resume stalled release
-        env:{% raw %}
-          GH_TOKEN: ${{ github.token }}
-          COMMIT: ${{ needs.plan-{% endraw %}{{ env_name }}{% raw %}.outputs.commit }}
-          EXPECTED_INFRA_OID: ${{ needs.plan-{% endraw %}{{ env_name }}{% raw %}.outputs.expected-infra-oid }}{% endraw %}
-          DEFAULT_BRANCH: {{ default_branch | tojson }}
-          ENVIRONMENT: {{ env_name | tojson }}
-          INFRA_PATH: {{ infra_path | tojson }}
-        run: |
-          set -euo pipefail
-          bash .github/actions/intentional-release/infra/record-applied.sh "$ENVIRONMENT" "$INFRA_PATH" "$COMMIT" \
-            --mode=zero-diff --expected-infra-oid="$EXPECTED_INFRA_OID"
-          bash .github/actions/intentional-release/infra/resume-stalled.sh "$ENVIRONMENT"
 {%- endif %}
 {%- endfor %}
