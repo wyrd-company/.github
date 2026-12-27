@@ -1,0 +1,370 @@
+# Rendered by wyrd-company/.github#templates/wyrd-release (part: terraform, service approval path).
+# Dispatched by https://release.intentional.foo once a repository collaborator
+# approves an Intentional Terraform ({{ terraform_prod_env }}) Check Run.
+name: Terraform production apply
+
+on:
+  workflow_dispatch:
+    inputs:
+      approval_id:
+        required: true
+        type: string
+      commit:
+        required: true
+        type: string
+      environment:
+        required: true
+        type: string
+      infra_tree:
+        required: true
+        type: string
+      state_lineage:
+        required: true
+        type: string
+      state_serial:
+        required: true
+        type: string
+      state_sha256:
+        required: true
+        type: string
+      plan_digest:
+        required: true
+        type: string
+
+concurrency:
+  group: terraform-{{ terraform_prod_env }}
+  cancel-in-progress: false
+  queue: max
+
+permissions: {}
+
+jobs:
+  verify-approval:
+    name: Verify service approval and claim execution
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+{%- if terraform_use_github_environments %}
+      actions: read
+{%- endif %}
+    outputs:{% raw %}
+      authorized: ${{ steps.verify.outputs.authorized }}{% endraw %}
+    steps:
+      - uses: actions/checkout@{{ actions.checkout }}
+        with:
+          ref: {{ default_branch | tojson }}
+          fetch-depth: 0
+          persist-credentials: false
+      - id: verify
+        name: Verify live default-branch tree, environment policy, and claim approval
+        env:{% raw %}
+          APPROVAL_ID: ${{ inputs.approval_id }}
+          COMMIT: ${{ inputs.commit }}
+          INPUT_ENV: ${{ inputs.environment }}
+          INFRA_TREE: ${{ inputs.infra_tree }}
+          STATE_LINEAGE: ${{ inputs.state_lineage }}
+          STATE_SERIAL: ${{ inputs.state_serial }}
+          STATE_SHA256: ${{ inputs.state_sha256 }}
+          PLAN_DIGEST: ${{ inputs.plan_digest }}
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          SERVER_URL: ${{ github.server_url }}{% endraw %}
+          PROD_ENV: {{ terraform_prod_env | tojson }}
+          DEFAULT_BRANCH: {{ default_branch | tojson }}
+          INFRA_PATH: {{ infra_path | tojson }}
+          USE_GH_ENVS: {{ ('true' if terraform_use_github_environments else 'false') | tojson }}
+        run: |
+          set -euo pipefail
+          if [[ "$INPUT_ENV" != "$PROD_ENV" ]]; then
+            echo "::error::Expected environment ${PROD_ENV}, got ${INPUT_ENV}."
+            exit 1
+          fi
+          if [[ ! "$COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Invalid 40-hex commit SHA: ${COMMIT}."
+            exit 1
+          fi
+          if [[ "$USE_GH_ENVS" == "true" ]]; then
+            info="$(gh api "repos/${REPOSITORY}/environments/terraform-${PROD_ENV}")"
+            jq -e '.deployment_branch_policy.custom_branch_policies == true and .deployment_branch_policy.protected_branches == false' <<<"$info" >/dev/null
+            policies="$(gh api "repos/${REPOSITORY}/environments/terraform-${PROD_ENV}/deployment-branch-policies")"
+            jq -e --arg branch "$DEFAULT_BRANCH" '.branch_policies | length == 1 and .[0].name == $branch and .[0].type == "branch"' <<<"$policies" >/dev/null
+          fi
+          git merge-base --is-ancestor "$COMMIT" "HEAD"
+          commit_tree="$(git rev-parse "${COMMIT}:${INFRA_PATH}")"
+          if [[ "$commit_tree" != "$INFRA_TREE" ]]; then
+            echo "::error::Commit ${COMMIT}:${INFRA_PATH} tree ${commit_tree} does not match ${INFRA_TREE}."
+            exit 1
+          fi
+
+          token_resp="$(curl --fail --silent --show-error \
+            -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
+            "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=https://release.intentional.foo")"
+          oidc_token="$(jq -er '.value' <<<"$token_resp")"
+          echo "::add-mask::$oidc_token"
+
+          live_tree="$(git rev-parse "HEAD:${INFRA_PATH}")"
+          if [[ "$live_tree" != "$INFRA_TREE" ]]; then
+            stale_payload="$(jq -nc --arg approval_id "$APPROVAL_ID" --arg environment "$PROD_ENV" \
+              '{mode: "stale-dispatch", approval_id: $approval_id, environment: $environment}')"
+            curl --silent --show-error --max-time 30 \
+              -X POST "https://release.intentional.foo/v1/terraform-approvals/supersede" \
+              -H "Authorization: Bearer ${oidc_token}" \
+              -H "Content-Type: application/json" \
+              -d "$stale_payload" || true
+            echo "::error::Default branch ${INFRA_PATH} moved ($live_tree != $INFRA_TREE); retired stale approval ${APPROVAL_ID}."
+            exit 1
+          fi
+
+          claim_payload="$(jq -nc \
+            --arg approval_id "$APPROVAL_ID" \
+            --arg commit "$COMMIT" \
+            --arg environment "$PROD_ENV" \
+            --arg infra_tree "$INFRA_TREE" \
+            --arg state_lineage "$STATE_LINEAGE" \
+            --arg state_serial "$STATE_SERIAL" \
+            --arg state_sha256 "$STATE_SHA256" \
+            --arg plan_digest "$PLAN_DIGEST" \
+            '{role: "orchestrator", approval_id: $approval_id, commit: $commit, environment: $environment, infra_tree: $infra_tree, state_lineage: $state_lineage, state_serial: $state_serial, state_sha256: $state_sha256, plan_digest: $plan_digest}')"
+          curl --fail --silent --show-error --max-time 30 \
+            -X POST "https://release.intentional.foo/v1/terraform-approvals/claim" \
+            -H "Authorization: Bearer ${oidc_token}" \
+            -H "Content-Type: application/json" \
+            -d "$claim_payload"
+          echo "authorized=true" >>"$GITHUB_OUTPUT"
+{%- if terraform_release_chain_gate %}
+
+  begin-apply-{{ terraform_prod_env }}:
+    name: Acquire {{ terraform_prod_env }} apply lease
+    needs: verify-approval
+    if: needs.verify-approval.outputs.authorized == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: write
+      id-token: write
+    outputs:{% raw %}
+      proceed: ${{ steps.begin.outputs.proceed }}
+      lease-oid: ${{ steps.begin.outputs.lease-oid }}
+      lease-run-attempt: ${{ steps.attempt.outputs.lease-run-attempt }}
+      outcome: ${{ steps.begin.outputs.outcome }}{% endraw %}
+    steps:
+      - id: attempt
+        run: echo "lease-run-attempt=${GITHUB_RUN_ATTEMPT}" >>"$GITHUB_OUTPUT"
+      - uses: actions/checkout@{{ actions.checkout }}
+        with:{% raw %}
+          ref: ${{ inputs.commit }}{% endraw %}
+          fetch-depth: 0
+          persist-credentials: false
+      - id: begin
+        name: Re-verify claim and acquire apply lease
+        env:{% raw %}
+          APPROVAL_ID: ${{ inputs.approval_id }}
+          COMMIT: ${{ inputs.commit }}
+          INFRA_TREE: ${{ inputs.infra_tree }}
+          STATE_LINEAGE: ${{ inputs.state_lineage }}
+          STATE_SERIAL: ${{ inputs.state_serial }}
+          STATE_SHA256: ${{ inputs.state_sha256 }}
+          PLAN_DIGEST: ${{ inputs.plan_digest }}
+          GH_TOKEN: ${{ github.token }}
+          SERVER_URL: ${{ github.server_url }}{% endraw %}
+          ENVIRONMENT: {{ terraform_prod_env | tojson }}
+          DEFAULT_BRANCH: {{ default_branch | tojson }}
+          INFRA_PATH: {{ infra_path | tojson }}
+        run: |
+          set -euo pipefail
+          auth="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          echo "::add-mask::$auth"
+          GIT_CONFIG_COUNT=1 \
+            GIT_CONFIG_KEY_0="http.${SERVER_URL}/.extraheader" \
+            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth" \
+            git fetch --quiet --no-tags origin "refs/heads/${DEFAULT_BRANCH}"
+          live_tree="$(git rev-parse "FETCH_HEAD:${INFRA_PATH}")"
+          if [[ "$live_tree" != "$INFRA_TREE" ]]; then
+            {
+              echo "proceed=false"
+              echo "lease-oid="
+              echo "outcome=superseded"
+            } >>"$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          token_resp="$(curl --fail --silent --show-error \
+            -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
+            "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=https://release.intentional.foo")"
+          oidc_token="$(jq -er '.value' <<<"$token_resp")"
+          echo "::add-mask::$oidc_token"
+          claim_payload="$(jq -nc \
+            --arg approval_id "$APPROVAL_ID" \
+            --arg commit "$COMMIT" \
+            --arg environment "$ENVIRONMENT" \
+            --arg infra_tree "$INFRA_TREE" \
+            --arg state_lineage "$STATE_LINEAGE" \
+            --arg state_serial "$STATE_SERIAL" \
+            --arg state_sha256 "$STATE_SHA256" \
+            --arg plan_digest "$PLAN_DIGEST" \
+            '{role: "lease", approval_id: $approval_id, commit: $commit, environment: $environment, infra_tree: $infra_tree, state_lineage: $state_lineage, state_serial: $state_serial, state_sha256: $state_sha256, plan_digest: $plan_digest}')"
+          curl --fail --silent --show-error --max-time 30 \
+            -X POST "https://release.intentional.foo/v1/terraform-approvals/claim" \
+            -H "Authorization: Bearer ${oidc_token}" \
+            -H "Content-Type: application/json" \
+            -d "$claim_payload"
+
+          bash .github/actions/intentional-release/infra/begin-apply.sh "$ENVIRONMENT" "$INFRA_PATH" "$COMMIT" --ci
+{%- endif %}
+
+  apply-{{ terraform_prod_env }}:
+    needs: {{ '[verify-approval, begin-apply-' ~ terraform_prod_env ~ ']' if terraform_release_chain_gate else 'verify-approval' }}
+    if: >-
+      needs.verify-approval.outputs.authorized == 'true'{% if terraform_release_chain_gate %} && needs.begin-apply-{{ terraform_prod_env }}.outputs.proceed == 'true'{% endif %}
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/terraform-apply-{{ terraform_prod_env }}.yml
+    with:{% raw %}
+      approval-id: ${{ inputs.approval_id }}
+      commit: ${{ inputs.commit }}
+      infra-tree: ${{ inputs.infra_tree }}
+      state-lineage: ${{ inputs.state_lineage }}
+      state-serial: ${{ inputs.state_serial }}
+      state-sha256: ${{ inputs.state_sha256 }}
+      plan-digest: ${{ inputs.plan_digest }}{% endraw %}
+{%- if terraform_release_chain_gate %}{% raw %}
+      lease-oid: ${{ needs.begin-apply-{% endraw %}{{ terraform_prod_env }}{% raw %}.outputs.lease-oid }}{% endraw %}
+{%- endif %}
+{%- if terraform_release_chain_gate %}
+
+  record-and-resume-{{ terraform_prod_env }}:
+    name: Record {{ terraform_prod_env }} infrastructure outcome
+    needs: [verify-approval, begin-apply-{{ terraform_prod_env }}, apply-{{ terraform_prod_env }}]
+    if: >-{% raw %}
+      always() && needs.begin-apply-{% endraw %}{{ terraform_prod_env }}{% raw %}.outputs.lease-oid != ''{% endraw %}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: write
+    steps:
+      - uses: actions/checkout@{{ actions.checkout }}
+        with:{% raw %}
+          ref: ${{ inputs.commit }}{% endraw %}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Record infrastructure marker, resume stalled release, and wake deferred pushes
+        env:{% raw %}
+          GH_TOKEN: ${{ github.token }}
+          COMMIT: ${{ inputs.commit }}
+          INFRA_TREE: ${{ inputs.infra_tree }}
+          LEASE_OID: ${{ needs.begin-apply-{% endraw %}{{ terraform_prod_env }}{% raw %}.outputs.lease-oid }}
+          LEASE_RUN_ATTEMPT: ${{ needs.begin-apply-{% endraw %}{{ terraform_prod_env }}{% raw %}.outputs.lease-run-attempt }}
+          APPLY_RESULT: ${{ needs.apply-{% endraw %}{{ terraform_prod_env }}{% raw %}.result }}
+          APPLY_RUN_ATTEMPT: ${{ needs.apply-{% endraw %}{{ terraform_prod_env }}{% raw %}.outputs.apply-run-attempt }}
+          APPLY_STARTED: ${{ needs.apply-{% endraw %}{{ terraform_prod_env }}{% raw %}.outputs.apply-started }}
+          APPLIED: ${{ needs.apply-{% endraw %}{{ terraform_prod_env }}{% raw %}.outputs.applied }}
+          OUTCOME: ${{ needs.apply-{% endraw %}{{ terraform_prod_env }}{% raw %}.outputs.outcome }}
+          REPOSITORY: ${{ github.repository }}
+          SERVER_URL: ${{ github.server_url }}{% endraw %}
+          DEFAULT_BRANCH: {{ default_branch | tojson }}
+          ENVIRONMENT: {{ terraform_prod_env | tojson }}
+          INFRA_PATH: {{ infra_path | tojson }}
+        run: |
+          set -euo pipefail
+          rec_out="$RUNNER_TEMP/record.out"
+          : >"$rec_out"
+          mode="mark-failed"
+          if [[ "$APPLY_RESULT" == "success" && "$APPLY_STARTED" == "true" && "$APPLIED" == "true" ]]; then
+            mode="applied"
+          elif [[ "$APPLY_RESULT" == "success" && "$APPLY_STARTED" == "false" && "$APPLY_RUN_ATTEMPT" == "$LEASE_RUN_ATTEMPT" ]]; then
+            mode="release-lease"
+          fi
+          GITHUB_OUTPUT="$rec_out" DEFAULT_BRANCH="$DEFAULT_BRANCH" \
+            bash .github/actions/intentional-release/infra/record-applied.sh "$ENVIRONMENT" "$INFRA_PATH" "$COMMIT" \
+            --mode="$mode" --lease-oid "$LEASE_OID"
+          if grep -qx 'lease-cleared=true' "$rec_out"; then
+            bash .github/actions/intentional-release/infra/resume-stalled.sh "$ENVIRONMENT"
+            auth="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+            echo "::add-mask::$auth"
+            g() {
+              GIT_CONFIG_COUNT=1 \
+                GIT_CONFIG_KEY_0="http.${SERVER_URL}/.extraheader" \
+                GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth" \
+                git "$@"
+            }
+            if [[ -z "$(g ls-remote origin "refs/intentional-release/infra-applying/${ENVIRONMENT}")" && -z "$(g ls-remote origin refs/heads/intentional-release/in-flight)" ]]; then
+              g fetch --quiet --no-tags --depth=1 origin "refs/heads/${DEFAULT_BRANCH}"
+              default_tree="$(git rev-parse "FETCH_HEAD:${INFRA_PATH}" 2>/dev/null || true)"
+              applied_tree=""
+              if [[ -n "$(g ls-remote origin "refs/intentional-release/infra/${ENVIRONMENT}")" ]]; then
+                g fetch --quiet --no-tags origin "refs/intentional-release/infra/${ENVIRONMENT}"
+                applied_tree="$(git show --no-patch --format=%B FETCH_HEAD | awk 'index($0, "tree: ") == 1 { print substr($0, 7); exit }')"
+              fi
+              if [[ -n "$default_tree" && "$default_tree" != "$applied_tree" ]]; then
+                if [[ "$mode" != "release-lease" || "$default_tree" != "$INFRA_TREE" ]]; then
+                  gh api --method POST "repos/${REPOSITORY}/actions/workflows/terraform.yml/dispatches" \
+                    -f ref="$DEFAULT_BRANCH" -f "inputs[environment]=${ENVIRONMENT}" -f "inputs[action]=apply" || true
+                fi
+              fi
+            fi
+          fi
+          if [[ "$OUTCOME" == "drift-aborted" || "$OUTCOME" == "claim-rejected" ]]; then
+            echo "::error::Apply did not run (outcome=${OUTCOME})."
+            exit 1
+          fi
+{%- endif %}
+
+  report-approval-outcome:
+    name: Report Terraform approval outcome
+    needs: {{ '[verify-approval, begin-apply-' ~ terraform_prod_env ~ ', apply-' ~ terraform_prod_env ~ ', record-and-resume-' ~ terraform_prod_env ~ ']' if terraform_release_chain_gate else '[verify-approval, apply-' ~ terraform_prod_env ~ ']' }}
+    if: always() && needs.verify-approval.outputs.authorized == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+    steps:
+      - name: Report terminal outcome to approval service
+        env:{% raw %}
+          APPROVAL_ID: ${{ inputs.approval_id }}
+          APPLY_RESULT: ${{ needs.apply-{% endraw %}{{ terraform_prod_env }}{% raw %}.result }}
+          APPLY_OUTCOME: ${{ needs.apply-{% endraw %}{{ terraform_prod_env }}{% raw %}.outputs.outcome }}{% endraw %}
+{%- if terraform_release_chain_gate %}{% raw %}
+          BEGIN_PROCEED: ${{ needs.begin-apply-{% endraw %}{{ terraform_prod_env }}{% raw %}.outputs.proceed }}
+          BEGIN_OUTCOME: ${{ needs.begin-apply-{% endraw %}{{ terraform_prod_env }}{% raw %}.outputs.outcome }}{% endraw %}
+{%- endif %}
+          GATED: {{ ('true' if terraform_release_chain_gate else 'false') | tojson }}
+        run: |
+          set -euo pipefail
+          if [[ "$APPLY_OUTCOME" == "claim-rejected" ]]; then
+            echo "::error::Apply claim was rejected; skipping /complete."
+            exit 1
+          fi
+          outcome="failed"
+          if [[ "$APPLY_OUTCOME" == "applied" && "$APPLY_RESULT" == "success" ]]; then
+            outcome="applied"
+          elif [[ "$APPLY_OUTCOME" == "deferred" || "$APPLY_OUTCOME" == "drift-aborted" || "$APPLY_OUTCOME" == "superseded" ]]; then
+            outcome="$APPLY_OUTCOME"
+          elif [[ "$GATED" == "true" && "${BEGIN_PROCEED:-}" == "false" ]]; then
+            outcome="${BEGIN_OUTCOME:-deferred}"
+          fi
+          payload="$(jq -nc --arg approval_id "$APPROVAL_ID" --arg outcome "$outcome" \
+            '{approval_id: $approval_id, outcome: $outcome}')"
+          for attempt in 1 2 3 4 5; do
+            token_resp="$(curl --fail --silent --show-error \
+              -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
+              "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=https://release.intentional.foo")"
+            oidc_token="$(jq -er '.value' <<<"$token_resp")"
+            echo "::add-mask::$oidc_token"
+            if curl --fail --silent --show-error --max-time 30 \
+              -X POST "https://release.intentional.foo/v1/terraform-approvals/complete" \
+              -H "Authorization: Bearer ${oidc_token}" \
+              -H "Content-Type: application/json" \
+              -d "$payload"; then
+              break
+            fi
+            if ((attempt == 5)); then
+              echo "::error::Failed to report Terraform approval outcome (${outcome}) after 5 attempts."
+              exit 1
+            fi
+            sleep $((attempt * 2))
+          done
+          if [[ "$GATED" != "true" && "$outcome" == "drift-aborted" ]]; then
+            echo "::error::Production apply aborted due to drift."
+            exit 1
+          fi

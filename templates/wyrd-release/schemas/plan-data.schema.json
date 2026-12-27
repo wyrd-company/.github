@@ -1,0 +1,30 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://wyrd.foo/schemas/wyrd-release/plan-data/1",
+  "title": "Wyrd release sidecar view of release-chain plan-data",
+  "description": "Vendored single-schema wrapper over Intentional Release's release-approval/1 plan-data so Toha validates .github/intentional/plan.json without requiring a $schema key.",
+  "type": "object",
+  "required": ["targets", "workflows"],
+  "properties": {
+    "units": false,
+    "targets": { "type": "object" },
+    "deploy": {
+      "type": "object",
+      "required": ["kind", "release_unit"],
+      "properties": {
+        "kind": { "enum": ["cloudflare-worker", "github-pages"] },
+        "release_unit": { "type": "string", "minLength": 1 }
+      }
+    },
+    "environments": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "pattern": "^[a-z][a-z0-9-]{0,62}$"
+      }
+    },
+    "hooks": { "type": "object" },
+    "workflows": { "type": "object" }
+  }
+}

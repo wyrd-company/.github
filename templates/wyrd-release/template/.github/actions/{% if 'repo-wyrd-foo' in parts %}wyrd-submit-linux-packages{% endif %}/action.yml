@@ -1,0 +1,32 @@
+# Rendered by wyrd-company/.github#templates/wyrd-release (part: repo-wyrd-foo).
+name: Submit Linux packages to repo.wyrd.foo
+description: Wrapper delegating release-chain Linux package dry-run and submission to wyrd-company/repo.wyrd.foo.
+
+inputs:
+  version:
+    description: Stable version of the release unit
+    required: true
+  release:
+    description: GitHub Release tag
+    required: true
+  files-directory:
+    description: Directory containing the release files and SHA256SUMS
+    required: true
+  consumer-path:
+    description: Consumer settings for the Linux packages, as JSON
+    required: true
+  dry-run:
+    description: Text true to check without credentials, or false to submit
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Submit Linux packages via repo.wyrd.foo
+      uses: {{ actions["repo-wyrd-foo-submit"] }}
+      with:{% raw %}
+        version: ${{ inputs.version }}
+        release: ${{ inputs.release }}
+        files-directory: ${{ inputs.files-directory }}
+        consumer-path: ${{ inputs.consumer-path }}
+        dry-run: ${{ inputs.dry-run }}{% endraw %}

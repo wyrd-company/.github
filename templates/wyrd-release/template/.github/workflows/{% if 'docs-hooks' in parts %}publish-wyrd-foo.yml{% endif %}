@@ -1,0 +1,48 @@
+# Rendered by wyrd-company/.github#templates/wyrd-release (part: docs-hooks).
+name: Publish to wyrd.foo
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        description: Release tag or commit ref to publish
+        required: false
+        type: string
+        default: ""
+      dry-run:
+        description: Validate without pushing to wyrd.foo
+        required: false
+        type: boolean
+        default: false
+    secrets:
+      WYRD_TOOLS_DOCS_PUBLISHER_APP_ID:
+        required: true
+      WYRD_TOOLS_DOCS_PUBLISHER_PRIVATE_KEY:
+        required: true
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Release tag or commit ref to publish
+        required: true
+        type: string
+      dry-run:
+        description: Validate without pushing to wyrd.foo
+        required: false
+        type: boolean
+        default: true
+
+permissions: {}
+
+jobs:
+  announce:
+    name: Publish docs to wyrd.foo
+    permissions:
+      contents: read
+    uses: {{ workflows["wyrd-foo-publish-docs"] }}
+    with:{% raw %}
+      ref: ${{ inputs.ref || github.ref_name }}
+      feature: false
+      dry-run: ${{ inputs.dry-run }}
+    secrets:
+      WYRD_TOOLS_DOCS_PUBLISHER_APP_ID: ${{ secrets.WYRD_TOOLS_DOCS_PUBLISHER_APP_ID }}
+      WYRD_TOOLS_DOCS_PUBLISHER_PRIVATE_KEY: ${{ secrets.WYRD_TOOLS_DOCS_PUBLISHER_PRIVATE_KEY }}{% endraw %}

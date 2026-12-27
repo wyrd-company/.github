@@ -1,0 +1,305 @@
+# Rendered by wyrd-company/.github#templates/wyrd-release (part: terraform).
+# Dedicated reusable workflow for {{ env_name }} Terraform apply. Bound by Entra
+# Flexible Federated Identity Credential job_workflow_ref.
+{%- set is_service_prod = (env_name == terraform_prod_env and effective_terraform_approval_path == 'service') %}
+{%- set env_var_key = env_name | upper | replace('-', '_') %}
+name: Terraform apply ({{ env_name }})
+
+on:
+  workflow_call:
+    inputs:
+{%- if is_service_prod %}
+      approval-id:
+        required: true
+        type: string
+{%- endif %}
+      commit:
+        required: true
+        type: string
+      infra-tree:
+        required: true
+        type: string
+      state-lineage:
+        required: true
+        type: string
+      state-serial:
+        required: true
+        type: string
+      state-sha256:
+        required: true
+        type: string
+      plan-digest:
+        required: true
+        type: string
+{%- if terraform_release_chain_gate %}
+      lease-oid:
+        required: true
+        type: string
+{%- endif %}
+    outputs:
+      apply-run-attempt:
+        value: {% raw %}${{ jobs.apply.outputs.apply-run-attempt }}{% endraw %}
+      apply-started:
+        value: {% raw %}${{ jobs.apply.outputs.apply-started }}{% endraw %}
+      applied:
+        value: {% raw %}${{ jobs.apply.outputs.applied }}{% endraw %}
+      outcome:
+        value: {% raw %}${{ jobs.apply.outputs.outcome }}{% endraw %}
+
+permissions: {}
+
+jobs:
+  apply:
+    name: Apply {{ env_name }}
+    runs-on: ubuntu-latest
+{%- if terraform_use_github_environments %}
+    environment: terraform-{{ env_name }}
+{%- endif %}
+    permissions:
+      contents: read
+      id-token: write
+    outputs:{% raw %}
+      apply-run-attempt: ${{ steps.attempt.outputs.apply-run-attempt }}
+      apply-started: ${{ steps.exec.outputs.apply-started || steps.precheck.outputs.apply-started }}
+      applied: ${{ steps.exec.outputs.applied || steps.precheck.outputs.applied }}
+      outcome: ${{ steps.exec.outputs.outcome || steps.precheck.outputs.outcome }}{% endraw %}
+    steps:
+      - id: attempt
+        name: Record apply run attempt
+        run: echo "apply-run-attempt=${GITHUB_RUN_ATTEMPT}" >>"$GITHUB_OUTPUT"
+      - uses: actions/checkout@{{ actions.checkout }}
+        with:{% raw %}
+          ref: ${{ inputs.commit }}{% endraw %}
+          fetch-depth: 0
+          persist-credentials: false
+{%- if is_service_prod %}
+      - id: precheck
+        name: Verify live default-branch tree and per-attempt service approval claim before Azure sign-in
+        env:{% raw %}
+          APPROVAL_ID: ${{ inputs.approval-id }}
+          COMMIT: ${{ inputs.commit }}
+          INFRA_TREE: ${{ inputs.infra-tree }}
+          STATE_LINEAGE: ${{ inputs.state-lineage }}
+          STATE_SERIAL: ${{ inputs.state-serial }}
+          STATE_SHA256: ${{ inputs.state-sha256 }}
+          PLAN_DIGEST: ${{ inputs.plan-digest }}
+          GH_TOKEN: ${{ github.token }}
+          SERVER_URL: ${{ github.server_url }}{% endraw %}
+          ENVIRONMENT: {{ env_name | tojson }}
+          DEFAULT_BRANCH: {{ default_branch | tojson }}
+          INFRA_PATH: {{ infra_path | tojson }}
+          GATED: {{ ('true' if terraform_release_chain_gate else 'false') | tojson }}
+        run: |
+          set -euo pipefail
+          auth="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          echo "::add-mask::$auth"
+          GIT_CONFIG_COUNT=1 \
+            GIT_CONFIG_KEY_0="http.${SERVER_URL}/.extraheader" \
+            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth" \
+            git fetch --quiet --no-tags origin "refs/heads/${DEFAULT_BRANCH}"
+          live_tree="$(git rev-parse "FETCH_HEAD:${INFRA_PATH}")"
+          if [[ "$live_tree" != "$INFRA_TREE" ]]; then
+            {
+              echo "proceed=false"
+              echo "apply-started=false"
+              echo "applied=false"
+              echo "outcome=superseded"
+            } >>"$GITHUB_OUTPUT"
+            echo "::notice::Default branch ${INFRA_PATH} tree moved ($live_tree != $INFRA_TREE); aborting before Azure sign-in."
+            exit 0
+          fi
+
+          token_resp="$(curl --fail --silent --show-error \
+            -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
+            "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=https://release.intentional.foo")"
+          oidc_token="$(jq -er '.value' <<<"$token_resp")"
+          echo "::add-mask::$oidc_token"
+
+          payload="$(jq -nc \
+            --arg approval_id "$APPROVAL_ID" \
+            --arg commit "$COMMIT" \
+            --arg environment "$ENVIRONMENT" \
+            --arg infra_tree "$INFRA_TREE" \
+            --arg state_lineage "$STATE_LINEAGE" \
+            --arg state_serial "$STATE_SERIAL" \
+            --arg state_sha256 "$STATE_SHA256" \
+            --arg plan_digest "$PLAN_DIGEST" \
+            '{role: "apply", approval_id: $approval_id, commit: $commit, environment: $environment, infra_tree: $infra_tree, state_lineage: $state_lineage, state_serial: $state_serial, state_sha256: $state_sha256, plan_digest: $plan_digest}')"
+
+          status="$(curl --silent --show-error --max-time 30 -o "$RUNNER_TEMP/claim.json" -w '%{http_code}' \
+            -X POST "https://release.intentional.foo/v1/terraform-approvals/claim" \
+            -H "Authorization: Bearer ${oidc_token}" \
+            -H "Content-Type: application/json" \
+            -d "$payload")"
+          if [[ "$status" == "200" ]]; then
+            echo "proceed=true" >>"$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [[ "$status" == "403" || "$status" == "409" ]]; then
+            {
+              echo "proceed=false"
+              echo "apply-started=false"
+              echo "applied=false"
+              echo "outcome=claim-rejected"
+            } >>"$GITHUB_OUTPUT"
+            echo "::error::Approval service rejected apply claim with HTTP ${status}: $(cat "$RUNNER_TEMP/claim.json")"
+            if [[ "$GATED" == "true" ]]; then
+              exit 0
+            fi
+            exit 1
+          fi
+          echo "::error::Unexpected response from approval service /claim (HTTP ${status}); failing closed."
+          exit 1
+{%- else %}
+      - id: precheck
+        name: Initialize apply precheck state
+        run: echo "proceed=true" >>"$GITHUB_OUTPUT"
+{%- endif %}
+      - name: Sign in to Azure with Entra OIDC ({{ env_name }} identity)
+        if: steps.precheck.outputs.proceed == 'true'
+        uses: azure/login@{{ actions["azure-login"] }}
+        with:
+          client-id: {{ "${{ vars.AZURE_CLIENT_ID }}" if terraform_use_github_environments else ("${{ vars.TERRAFORM_" ~ env_var_key ~ "_AZURE_CLIENT_ID }}") }}
+          tenant-id: {% raw %}${{ vars.AZURE_TENANT_ID }}{% endraw %}
+          subscription-id: {% raw %}${{ vars.AZURE_SUBSCRIPTION_ID }}{% endraw %}
+      - name: Fetch write-scoped Cloudflare apply token from {{ env_name }} Key Vault
+        if: steps.precheck.outputs.proceed == 'true'
+        env:
+          KEY_VAULT_URL: {{ "${{ vars.AZURE_KEY_VAULT_URL }}" if terraform_use_github_environments else ("${{ vars.TERRAFORM_" ~ env_var_key ~ "_KEY_VAULT_URL }}") }}
+        run: |
+          vault_name="$(echo "$KEY_VAULT_URL" | sed -E 's|^https://([^.]+)\.vault\.azure\.net/?$|\1|')"
+          token="$(az keyvault secret show --vault-name "$vault_name" --name cloudflare-terraform-apply-token --query value -o tsv)"
+          echo "::add-mask::$token"
+          echo "CLOUDFLARE_API_TOKEN=$token" >>"$GITHUB_ENV"
+      - name: Set up Terraform
+        if: steps.precheck.outputs.proceed == 'true'
+        uses: hashicorp/setup-terraform@{{ actions["setup-terraform"] }}
+        with:
+          terraform_version: {{ terraform_version | tojson }}
+          terraform_wrapper: false
+      - id: exec
+        name: Verify state, plan digest, and apply {{ env_name }} infrastructure
+        if: steps.precheck.outputs.proceed == 'true'
+        env:{% raw %}
+          COMMIT: ${{ inputs.commit }}
+          INFRA_TREE: ${{ inputs.infra-tree }}
+          EXPECTED_STATE_LINEAGE: ${{ inputs.state-lineage }}
+          EXPECTED_STATE_SERIAL: ${{ inputs.state-serial }}
+          EXPECTED_STATE_SHA256: ${{ inputs.state-sha256 }}
+          EXPECTED_PLAN_DIGEST: ${{ inputs.plan-digest }}{% endraw %}
+{%- if terraform_release_chain_gate %}{% raw %}
+          LEASE_OID: ${{ inputs.lease-oid }}{% endraw %}
+{%- endif %}{% raw %}
+          GH_TOKEN: ${{ github.token }}
+          SERVER_URL: ${{ github.server_url }}
+          ARM_CLIENT_ID: {% endraw %}{{ "${{ vars.AZURE_CLIENT_ID }}" if terraform_use_github_environments else ("${{ vars.TERRAFORM_" ~ env_var_key ~ "_AZURE_CLIENT_ID }}") }}{% raw %}
+          ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+          ARM_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+          ARM_USE_OIDC: "true"
+          ARM_USE_AZUREAD: "true"
+          TF_STATE_RG: ${{ vars.TERRAFORM_STATE_RESOURCE_GROUP }}
+          TF_STATE_SA: ${{ vars.TERRAFORM_STATE_STORAGE_ACCOUNT }}
+          TF_VAR_cloudflare_account_id: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}{% endraw %}
+          ENVIRONMENT: {{ env_name | tojson }}
+          DEFAULT_BRANCH: {{ default_branch | tojson }}
+          INFRA_PATH: {{ infra_path | tojson }}
+          CONTAINER_PREFIX: {{ terraform_state_container_prefix | tojson }}
+          GATED: {{ ('true' if terraform_release_chain_gate else 'false') | tojson }}
+          SERVICE_PROD: {{ ('true' if is_service_prod else 'false') | tojson }}
+        run: |
+          set -euo pipefail
+          plan_file="$RUNNER_TEMP/apply.tfplan"
+          cleanup() { rm -f "$plan_file" "$RUNNER_TEMP/apply-state.json" "$RUNNER_TEMP/apply-plan.json"; }
+          trap cleanup EXIT
+
+          terraform -chdir="$INFRA_PATH" init -input=false \
+            -backend-config="resource_group_name=$TF_STATE_RG" \
+            -backend-config="storage_account_name=$TF_STATE_SA" \
+            -backend-config="container_name=${CONTAINER_PREFIX}-${ENVIRONMENT}" \
+            -backend-config="key=terraform.tfstate"
+
+          terraform -chdir="$INFRA_PATH" state pull >"$RUNNER_TEMP/apply-state.json"
+          actual_lineage="$(jq -r '.lineage // ""' "$RUNNER_TEMP/apply-state.json")"
+          actual_serial="$(jq -r '.serial // 0' "$RUNNER_TEMP/apply-state.json")"
+          actual_sha256="$(sha256sum "$RUNNER_TEMP/apply-state.json" | awk '{print $1}')"
+
+          var_args=()
+          if [[ -f "${INFRA_PATH}/${ENVIRONMENT}.tfvars" ]]; then
+            var_args+=("-var-file=${ENVIRONMENT}.tfvars")
+          fi
+          set +e
+          terraform -chdir="$INFRA_PATH" plan -input=false -lock=true -detailed-exitcode \
+            "${var_args[@]}" -out="$plan_file"
+          plan_rc=$?
+          set -e
+          if [[ "$plan_rc" -ne 0 && "$plan_rc" -ne 2 ]]; then
+            echo "::error::Pre-apply terraform plan failed with exit code $plan_rc."
+            exit "$plan_rc"
+          fi
+          terraform -chdir="$INFRA_PATH" show -json "$plan_file" >"$RUNNER_TEMP/apply-plan.json"
+          actual_digest="$(python3 - "$RUNNER_TEMP/apply-plan.json" <<'PY'
+          import hashlib, json, sys
+          plan = json.load(open(sys.argv[1], encoding="utf-8"))
+          def canonical(val):
+              if isinstance(val, dict):
+                  return {k: canonical(val[k]) for k in sorted(val)}
+              if isinstance(val, list):
+                  return [canonical(v) for v in val]
+              return val
+          payload = {
+              "resource_changes": canonical(plan.get("resource_changes", [])),
+              "output_changes": canonical(plan.get("output_changes", {})),
+          }
+          print(hashlib.sha256(json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")).hexdigest())
+          PY
+          )"
+          if [[ "$actual_lineage" != "$EXPECTED_STATE_LINEAGE" || "$actual_serial" != "$EXPECTED_STATE_SERIAL" || "$actual_sha256" != "$EXPECTED_STATE_SHA256" || "$actual_digest" != "$EXPECTED_PLAN_DIGEST" ]]; then
+            {
+              echo "apply-started=false"
+              echo "applied=false"
+              echo "outcome=drift-aborted"
+            } >>"$GITHUB_OUTPUT"
+            echo "::error::Approved plan drift detected before apply (expected digest=$EXPECTED_PLAN_DIGEST, actual=$actual_digest)."
+            if [[ "$GATED" == "true" || "$SERVICE_PROD" == "true" ]]; then
+              exit 0
+            fi
+            exit 1
+          fi
+{%- if terraform_release_chain_gate %}
+          check_out="$RUNNER_TEMP/in-flight-check.out"
+          : >"$check_out"
+          GITHUB_OUTPUT="$check_out" DEFAULT_BRANCH="$DEFAULT_BRANCH" \
+            bash .github/actions/intentional-release/infra/check-in-flight.sh \
+            "$INFRA_PATH" "$COMMIT" --environment "$ENVIRONMENT" --lease-oid "$LEASE_OID" --ci
+          if grep -qx 'conflict=true' "$check_out"; then
+            {
+              echo "apply-started=false"
+              echo "applied=false"
+              echo "outcome=deferred"
+            } >>"$GITHUB_OUTPUT"
+            exit 0
+          fi
+{%- endif %}
+{%- if is_service_prod %}
+          auth="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          echo "::add-mask::$auth"
+          GIT_CONFIG_COUNT=1 \
+            GIT_CONFIG_KEY_0="http.${SERVER_URL}/.extraheader" \
+            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth" \
+            git fetch --quiet --no-tags origin "refs/heads/${DEFAULT_BRANCH}"
+          live_tree="$(git rev-parse "FETCH_HEAD:${INFRA_PATH}")"
+          if [[ "$live_tree" != "$INFRA_TREE" ]]; then
+            {
+              echo "apply-started=false"
+              echo "applied=false"
+              echo "outcome=superseded"
+            } >>"$GITHUB_OUTPUT"
+            exit 0
+          fi
+{%- endif %}
+          echo "apply-started=true" >>"$GITHUB_OUTPUT"
+          terraform -chdir="$INFRA_PATH" apply -input=false -auto-approve "$plan_file"
+          {
+            echo "applied=true"
+            echo "outcome=applied"
+          } >>"$GITHUB_OUTPUT"

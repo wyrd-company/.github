@@ -1,0 +1,237 @@
+# Rendered by wyrd-company/.github#templates/wyrd-release (part: terraform).
+# Dedicated reusable workflow for read-only Terraform plans. Bound by Entra
+# Flexible Federated Identity Credential job_workflow_ref.
+name: Terraform plan executor
+
+on:
+  workflow_call:
+    inputs:
+      environment:
+        required: true
+        type: string
+      fail-on-changes:
+        required: false
+        type: boolean
+        default: false
+    outputs:
+      exit-code:
+        value: {% raw %}${{ jobs.plan.outputs.exit-code }}{% endraw %}
+      commit:
+        value: {% raw %}${{ jobs.plan.outputs.commit }}{% endraw %}
+      infra-tree:
+        value: {% raw %}${{ jobs.plan.outputs.infra-tree }}{% endraw %}
+      expected-infra-oid:
+        value: {% raw %}${{ jobs.plan.outputs.expected-infra-oid }}{% endraw %}
+      plan-run-id:
+        value: {% raw %}${{ jobs.plan.outputs.plan-run-id }}{% endraw %}
+      plan-run-attempt:
+        value: {% raw %}${{ jobs.plan.outputs.plan-run-attempt }}{% endraw %}
+      plan-run-url:
+        value: {% raw %}${{ jobs.plan.outputs.plan-run-url }}{% endraw %}
+      summary:
+        value: {% raw %}${{ jobs.plan.outputs.summary }}{% endraw %}
+      state-lineage:
+        value: {% raw %}${{ jobs.plan.outputs.state-lineage }}{% endraw %}
+      state-serial:
+        value: {% raw %}${{ jobs.plan.outputs.state-serial }}{% endraw %}
+      state-sha256:
+        value: {% raw %}${{ jobs.plan.outputs.state-sha256 }}{% endraw %}
+      plan-digest:
+        value: {% raw %}${{ jobs.plan.outputs.plan-digest }}{% endraw %}
+
+permissions: {}
+
+jobs:
+  plan:
+    name: Plan {% raw %}${{ inputs.environment }}{% endraw %}
+    runs-on: ubuntu-latest
+{%- if terraform_use_github_environments %}
+    environment: terraform-plan
+{%- endif %}
+    permissions:
+      contents: read
+      id-token: write
+    outputs:{% raw %}
+      exit-code: ${{ steps.plan.outputs.exit-code }}
+      commit: ${{ steps.meta.outputs.commit }}
+      infra-tree: ${{ steps.meta.outputs.infra-tree }}
+      expected-infra-oid: ${{ steps.meta.outputs.expected-infra-oid }}
+      plan-run-id: ${{ steps.meta.outputs.plan-run-id }}
+      plan-run-attempt: ${{ steps.meta.outputs.plan-run-attempt }}
+      plan-run-url: ${{ steps.meta.outputs.plan-run-url }}
+      summary: ${{ steps.plan.outputs.summary }}
+      state-lineage: ${{ steps.plan.outputs.state-lineage }}
+      state-serial: ${{ steps.plan.outputs.state-serial }}
+      state-sha256: ${{ steps.plan.outputs.state-sha256 }}
+      plan-digest: ${{ steps.plan.outputs.plan-digest }}{% endraw %}
+    steps:
+      - uses: actions/checkout@{{ actions.checkout }}
+        with:
+          persist-credentials: false
+      - id: meta
+        name: Record commit, infrastructure tree, and observed marker
+        env:{% raw %}
+          ENVIRONMENT: ${{ inputs.environment }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          SERVER_URL: ${{ github.server_url }}
+          REPOSITORY: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}{% endraw %}
+          INFRA_PATH: {{ infra_path | tojson }}
+        run: |
+          commit="$(git rev-parse HEAD)"
+          infra_tree="$(git rev-parse "HEAD:${INFRA_PATH}")"
+          auth="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          echo "::add-mask::$auth"
+          expected_oid="$(GIT_CONFIG_COUNT=1 \
+            GIT_CONFIG_KEY_0="http.${SERVER_URL}/.extraheader" \
+            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth" \
+            git ls-remote origin "refs/intentional-release/infra/$ENVIRONMENT" | awk '{print $1}')"
+          {
+            echo "commit=$commit"
+            echo "infra-tree=$infra_tree"
+            echo "expected-infra-oid=$expected_oid"
+            echo "plan-run-id=$RUN_ID"
+            echo "plan-run-attempt=$RUN_ATTEMPT"
+            echo "plan-run-url=${SERVER_URL}/${REPOSITORY}/actions/runs/${RUN_ID}/attempts/${RUN_ATTEMPT}"
+          } >>"$GITHUB_OUTPUT"
+      - name: Sign in to Azure with Entra OIDC (plan identity)
+        uses: azure/login@{{ actions["azure-login"] }}
+        with:
+          client-id: {{ "${{ vars.AZURE_CLIENT_ID }}" if terraform_use_github_environments else "${{ vars.TERRAFORM_PLAN_AZURE_CLIENT_ID }}" }}
+          tenant-id: {% raw %}${{ vars.AZURE_TENANT_ID }}{% endraw %}
+          subscription-id: {% raw %}${{ vars.AZURE_SUBSCRIPTION_ID }}{% endraw %}
+      - id: kv
+        name: Fetch read-scoped Cloudflare plan token from plan Key Vault
+        env:
+          KEY_VAULT_URL: {{ "${{ vars.AZURE_KEY_VAULT_URL }}" if terraform_use_github_environments else "${{ vars.TERRAFORM_PLAN_KEY_VAULT_URL }}" }}
+        run: |
+          vault_name="$(echo "$KEY_VAULT_URL" | sed -E 's|^https://([^.]+)\.vault\.azure\.net/?$|\1|')"
+          token="$(az keyvault secret show --vault-name "$vault_name" --name cloudflare-terraform-plan-token --query value -o tsv)"
+          echo "::add-mask::$token"
+          echo "CLOUDFLARE_API_TOKEN=$token" >>"$GITHUB_ENV"
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@{{ actions["setup-terraform"] }}
+        with:
+          terraform_version: {{ terraform_version | tojson }}
+          terraform_wrapper: false
+      - id: plan
+        name: Run read-only Terraform plan and compute canonical digest
+        env:{% raw %}
+          ENVIRONMENT: ${{ inputs.environment }}
+          FAIL_ON_CHANGES: ${{ inputs.fail-on-changes }}
+          ARM_CLIENT_ID: {% endraw %}{{ "${{ vars.AZURE_CLIENT_ID }}" if terraform_use_github_environments else "${{ vars.TERRAFORM_PLAN_AZURE_CLIENT_ID }}" }}{% raw %}
+          ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+          ARM_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+          ARM_USE_OIDC: "true"
+          ARM_USE_AZUREAD: "true"
+          TF_STATE_RG: ${{ vars.TERRAFORM_STATE_RESOURCE_GROUP }}
+          TF_STATE_SA: ${{ vars.TERRAFORM_STATE_STORAGE_ACCOUNT }}
+          TF_VAR_cloudflare_account_id: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}{% endraw %}
+          INFRA_PATH: {{ infra_path | tojson }}
+          CONTAINER_PREFIX: {{ terraform_state_container_prefix | tojson }}
+        run: |
+          set -euo pipefail
+          plan_file="$RUNNER_TEMP/plan.tfplan"
+          cleanup() { rm -f "$plan_file" "$RUNNER_TEMP/state.json" "$RUNNER_TEMP/plan.json"; }
+          trap cleanup EXIT
+
+          terraform -chdir="$INFRA_PATH" init -input=false \
+            -backend-config="resource_group_name=$TF_STATE_RG" \
+            -backend-config="storage_account_name=$TF_STATE_SA" \
+            -backend-config="container_name=${CONTAINER_PREFIX}-${ENVIRONMENT}" \
+            -backend-config="key=terraform.tfstate"
+
+          terraform -chdir="$INFRA_PATH" state pull >"$RUNNER_TEMP/state.json"
+          state_lineage="$(jq -r '.lineage // ""' "$RUNNER_TEMP/state.json")"
+          state_serial="$(jq -r '.serial // 0' "$RUNNER_TEMP/state.json")"
+          state_sha256="$(sha256sum "$RUNNER_TEMP/state.json" | awk '{print $1}')"
+
+          var_args=()
+          if [[ -f "${INFRA_PATH}/${ENVIRONMENT}.tfvars" ]]; then
+            var_args+=("-var-file=${ENVIRONMENT}.tfvars")
+          fi
+          set +e
+          terraform -chdir="$INFRA_PATH" plan -input=false -lock=false -detailed-exitcode \
+            "${var_args[@]}" -out="$plan_file"
+          plan_rc=$?
+          set -e
+          if [[ "$plan_rc" -ne 0 && "$plan_rc" -ne 2 ]]; then
+            echo "::error::terraform plan failed with exit code $plan_rc."
+            exit "$plan_rc"
+          fi
+
+          terraform -chdir="$INFRA_PATH" show -json "$plan_file" >"$RUNNER_TEMP/plan.json"
+          plan_digest="$(python3 - "$RUNNER_TEMP/plan.json" "$RUNNER_TEMP/summary.txt" <<'PY'
+          import hashlib, json, sys
+
+          plan = json.load(open(sys.argv[1], encoding="utf-8"))
+          summary_path = sys.argv[2]
+
+          def canonical(val):
+              if isinstance(val, dict):
+                  return {k: canonical(val[k]) for k in sorted(val)}
+              if isinstance(val, list):
+                  return [canonical(v) for v in val]
+              return val
+
+          def redact(val, sensitive):
+              if sensitive is True:
+                  return "(sensitive value)"
+              if isinstance(val, dict) and isinstance(sensitive, dict):
+                  return {k: redact(val[k], sensitive.get(k, False)) for k in val}
+              if isinstance(val, list) and isinstance(sensitive, list):
+                  return [redact(v, sensitive[i] if i < len(sensitive) else False) for i, v in enumerate(val)]
+              return val
+
+          payload = {
+              "resource_changes": canonical(plan.get("resource_changes", [])),
+              "output_changes": canonical(plan.get("output_changes", {})),
+          }
+          digest = hashlib.sha256(
+              json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
+          ).hexdigest()
+
+          lines = []
+          for rc in plan.get("resource_changes", []):
+              change = rc.get("change", {})
+              actions = change.get("actions", [])
+              if actions == ["no-op"]:
+                  continue
+              before = redact(change.get("before"), change.get("before_sensitive"))
+              after = redact(change.get("after"), change.get("after_sensitive"))
+              lines.append(f"- {rc.get('address')}: {','.join(actions)} (before={json.dumps(before, sort_keys=True)}, after={json.dumps(after, sort_keys=True)})")
+
+          summary = "\n".join(lines) if lines else "No infrastructure changes."
+          if len(summary.encode("utf-8")) > 16000:
+              summary = summary.encode("utf-8")[:15950].decode("utf-8", errors="ignore") + "\n... (truncated)"
+          with open(summary_path, "w", encoding="utf-8") as fh:
+              fh.write(summary)
+          print(digest)
+          PY
+          )"
+          {
+            echo "### Terraform plan ($ENVIRONMENT)"
+            echo ""
+            cat "$RUNNER_TEMP/summary.txt"
+            echo ""
+            echo "Plan digest: \`$plan_digest\` (state lineage \`$state_lineage\`, serial \`$state_serial\`)"
+          } >>"$GITHUB_STEP_SUMMARY"
+
+          delimiter="ghadelimiter_${RANDOM}_${RANDOM}"
+          {
+            echo "exit-code=$plan_rc"
+            echo "state-lineage=$state_lineage"
+            echo "state-serial=$state_serial"
+            echo "state-sha256=$state_sha256"
+            echo "plan-digest=$plan_digest"
+            echo "summary<<$delimiter"
+            cat "$RUNNER_TEMP/summary.txt"
+            echo ""
+            echo "$delimiter"
+          } >>"$GITHUB_OUTPUT"
+
+          if [[ "$FAIL_ON_CHANGES" == "true" && "$plan_rc" -eq 2 ]]; then
+            echo "::error::Scheduled drift check detected pending Terraform changes for $ENVIRONMENT."
+            exit 2
+          fi

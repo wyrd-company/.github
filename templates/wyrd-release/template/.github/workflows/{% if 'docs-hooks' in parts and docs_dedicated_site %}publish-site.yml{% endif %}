@@ -1,0 +1,81 @@
+# Rendered by wyrd-company/.github#templates/wyrd-release (part: docs-hooks).
+name: Publish to {{ docs_site_key }}
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        description: Release tag or commit ref to publish
+        required: false
+        type: string
+        default: ""
+      dry-run:
+        description: Validate without opening a pull request on {{ docs_site_key }}
+        required: false
+        type: boolean
+        default: false
+    secrets:
+      {{ docs_site_app_client_id_secret }}:
+        required: false
+      {{ docs_site_app_private_key_secret }}:
+        required: false
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Release tag or commit ref to publish
+        required: false
+        type: string
+        default: ""
+      dry-run:
+        description: Validate without opening a pull request on {{ docs_site_key }}
+        required: false
+        type: boolean
+        default: true
+
+permissions: {}
+
+jobs:
+  artifact:
+    name: Build {{ docs_site_key }} release artifact
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:{% raw %}
+      version: ${{ steps.build.outputs.version }}
+      date: ${{ steps.build.outputs.date }}{% endraw %}
+    steps:
+      - uses: actions/checkout@{{ actions.checkout }}
+        with:{% raw %}
+          ref: ${{ inputs.ref || github.ref }}
+          fetch-depth: 0
+          persist-credentials: false{% endraw %}
+      - name: Create site artifact directory
+        run: mkdir -p "$RUNNER_TEMP/site-artifact"
+      - id: build
+        name: Build site release artifact
+        uses: {{ docs_site_artifact_recipe | tojson }}
+        with:{% raw %}
+          tag: ${{ inputs.ref || (github.ref_type == 'tag' && github.ref_name) || '' }}
+          dry-run: ${{ inputs.dry-run }}
+          output-directory: ${{ runner.temp }}/site-artifact{% endraw %}
+      - uses: actions/upload-artifact@{{ actions["upload-artifact"] }}
+        with:
+          name: {{ docs_site_artifact_name | tojson }}{% raw %}
+          path: ${{ runner.temp }}/site-artifact/{% endraw %}
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish release artifact to {{ docs_site_key }}
+    needs: artifact
+    permissions: {}
+    uses: {{ site_publishers[docs_site_key] }}
+    with:
+      component: {{ docs_site_component | tojson }}{% raw %}
+      version: ${{ needs.artifact.outputs.version }}{% endraw %}
+      artifact: {{ docs_site_artifact_name | tojson }}{% raw %}
+      date: ${{ needs.artifact.outputs.date }}
+      dry-run: ${{ inputs.dry-run }}
+    secrets:{% endraw %}
+      app-client-id: {{ "${{ secrets." ~ docs_site_app_client_id_secret ~ " }}" }}
+      app-private-key: {{ "${{ secrets." ~ docs_site_app_private_key_secret ~ " }}" }}
