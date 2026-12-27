@@ -1,0 +1,13 @@
+$schema: https://refinery.systems/ontology/assumption
+relationships:
+  references:
+    - terraform-execution
+    - wyrd-release-sidecars
+description: >-
+  Microsoft Entra ID Flexible Federated Identity Credentials (`claimsMatchingExpression`, ARM `api-version=2025-01-31-preview` on User-Assigned Managed Identities) accept and enforce exact `claims['repository_id'] eq '<repo_id>'`, `claims['sub'] eq '...'`, and `claims['job_workflow_ref'] eq '<owner>/<repo>/.github/workflows/<file>@refs/heads/<default-branch>'` simultaneously against GitHub Actions' standard unmodified OIDC tokens (including for local reusable workflows called via `uses: ./.github/workflows/<file>`), isolating `terraform-plan`, pre-production `terraform-apply-<env>.yml`, and production `terraform-apply.yml` identities without customizing the repository's global OIDC `sub` template.
+end-descendant-type: spike
+evidence:
+  - >-
+    Microsoft Entra ID documentation for Flexible Federated Identity Credentials on issuer `https://token.actions.githubusercontent.com` lists `sub`, `job_workflow_ref`, `repository_id`, and `repository_owner_id` as supported claims with `eq` and `matches` operators, and documents `claimsMatchingExpression` on User-Assigned Managed Identities via ARM `api-version=2025-01-31-preview`.
+  - >-
+    Live Azure verification against a real User-Assigned Managed Identity—proving that `terraform.yml` obtains `terraform-plan` and is rejected for `terraform-apply-<env>.yml` and `terraform-apply.yml`, while called local reusable workflows obtain only their own `job_workflow_ref`-bound identity—is required before shipping the `wyrd-company/.github` bootstrap script and `templates/wyrd-release/`'s `terraform` part.

@@ -84,13 +84,7 @@ properties:
     A release at or above 1.0.0 states that other people rely on the
     repository.
   floor: >-
-    The controls every repository carries at every tier and every rung from
-    Building: the workflow creates the release commit and tag through the
-    release authority; organization rulesets make tags immutable and refuse
-    unclassified tags; a job reaches a credential only through an environment
-    and Key Vault; the repository holds no repository-level secret; and
-    recovery runs from the immutable tag and performs only missing work. No
-    answer lowers the floor.
+    The controls every repository carries at every tier and every rung from Building: the workflow creates the release commit and tag through the release authority; organization rulesets make tags immutable and refuse unclassified tags; a job reaches a credential only through a GitHub environment (or, on private GitHub Free repositories where GitHub environments are unavailable, workflow-scoped OIDC federation) and Key Vault; the repository holds no repository-level secret; and recovery runs from the immutable tag and performs only missing work. No answer lowers the floor.
   assurance: >-
     The controls automation performs without a person. A release rehearsal in
     continuous integration for every commit with unreleased intents, a
@@ -143,12 +137,7 @@ properties:
     organization creates its own Apps from the published instructions and
     names them in its answers.
   environment: >-
-    A GitHub environment of a repository. It is the only route from a workflow
-    job to a credential, and it carries the protection rules the tier
-    requires. It holds the identifiers for federated sign-in to Azure, the Key
-    Vault address, the App identifier, and the signing key name as variables,
-    and no secret value. Terraform outputs these values and Airlock writes
-    them.
+    A GitHub environment of a repository (on public repositories and private GitHub Pro, Team, and Enterprise repositories). It carries the protection rules the tier requires plus the non-secret identifiers for federated sign-in to Azure, the Key Vault address, the App identifier, and the signing key name as variables, with no secret value. The `wyrd-company/.github` bootstrap script writes initial non-secret Terraform environment variables and Airlock enforces and audits ongoing policies as adopted. On private GitHub Free repositories where configurable GitHub environments are unavailable, non-secret repository variables paired with workflow-scoped Entra ID OIDC federated credentials (`repository_id`, `sub`, and `job_workflow_ref`) provide the equivalent secret-free route into Azure Key Vault.
   key-vault: >-
     The Azure Key Vault a workflow reads from after federated sign-in through
     its environment. Every credential a workflow needs that a service cannot
@@ -162,21 +151,9 @@ properties:
     verifies, rotates, and revokes each credential. No other part creates or
     replaces a secret.
   cloud-resource: >-
-    A resource in Cloudflare, AWS, or Azure, including each Key Vault, the
-    Terraform state storage, and the trust between GitHub and Azure. Terraform
-    creates and changes cloud resources and holds no secret value. A scheduled
-    Terraform plan reports any difference between the declared resources and
-    what the cloud holds.
-    A Wyrd app declares the resources it alone owns in Terraform in its own
-    repository. Shared delivery identities, vaults, roles, environment outputs
-    and account-wide services are declared in the infrastructure repository.
-    The app reads those outputs as inputs to its own declaration.
+    A resource in Cloudflare, AWS, or Azure, including each Key Vault, the Terraform state storage, and the trust between GitHub and Azure. Infrastructure belongs beside the repository it supports: each Wyrd repository declares its own cloud resources in Terraform under `infra/` inside that repository, holding no secret value, with no separate central infrastructure repository. An idempotent bootstrap script in `wyrd-company/.github` creates the shared versioned Azure Terraform state storage account and bootstraps each repository's per-`(repository, environment)` state containers (with seeded empty v4 state), Entra OIDC managed identities, per-environment Key Vaults, and initial non-secret configuration. A scheduled Terraform plan reports any difference between the declared resources and what the cloud holds.
   repository-settings: >-
-    The GitHub configuration of a repository and the organization: rulesets,
-    environments with their protection rules and variables, and the trusted
-    publishing settings of each registry. Airlock applies them from the
-    declared configuration, and its audit reports any difference between the
-    declaration and what GitHub and the registries hold.
+    The GitHub configuration of a repository and the organization: rulesets, environments with their protection rules and variables, and the trusted publishing settings of each registry. As each GitHub setting is identified, Wyrd decides incrementally whether it belongs in Terraform (`infra/` beside the repository it supports), Airlock (organization-wide policy, rules, and drift audits), or the per-repository bootstrap script in `wyrd-company/.github`.
 features:
   adopt-by-interview: >-
     A repository answers the template's questions, including its targets, and
@@ -211,6 +188,5 @@ open-questions:
     How are products and environments separated across cloud accounts?
 exclusions:
   - Intentional generating or running workflows.
-  - Terraform changing GitHub settings.
   - A workflow creating, replacing, or revoking a secret.
   - A workflow or a deploy granting itself access or changing its own trust.
