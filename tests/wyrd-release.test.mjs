@@ -151,6 +151,7 @@ test('part rendering: each part individually and all parts combined with zero ov
     answers: {
       default_branch: 'main',
       has_release_chain_plan: true,
+      has_release_chain_infra_helpers: true,
       terraform_release_chain_gate: true,
       infra_path: 'infra',
       terraform_environments: 'staging production',
@@ -285,6 +286,7 @@ test('gated Terraform Mode A github-environment (Worker + single-env github-page
     answers: {
       default_branch: 'main',
       has_release_chain_plan: true,
+      has_release_chain_infra_helpers: true,
       terraform_release_chain_gate: true,
       infra_path: 'infra',
       terraform_environments: 'github-pages',
@@ -357,6 +359,7 @@ test('gated Terraform Mode A service and Mode B private GitHub Free enforce serv
     answers: {
       default_branch: 'main',
       has_release_chain_plan: true,
+      has_release_chain_infra_helpers: true,
       terraform_release_chain_gate: true,
       infra_path: 'infra',
       terraform_environments: 'staging production',
@@ -407,6 +410,7 @@ test('gated Terraform Mode A service and Mode B private GitHub Free enforce serv
     answers: {
       default_branch: 'main',
       has_release_chain_plan: true,
+      has_release_chain_infra_helpers: true,
       terraform_release_chain_gate: true,
       infra_path: 'infra',
       terraform_environments: 'staging production',
@@ -520,14 +524,16 @@ test('Review Round 1 guards: reserved plan env, service gate (#250), staging aut
     }
   }
 
-  // 3) terraform_auto_apply_staging: false with gate enabled skips push auto-apply,
-  // keeps manual workflow_dispatch (action=apply) leased apply route, and records zero-diff on push
+  // 3) terraform_auto_apply_staging: false with gate enabled skips push and automated wakeup applies,
+  // requires explicit apply_manual_staging=true for manual staging apply, omits staging recorder wakeup,
+  // and still records zero-diff on push and wakes production normally
   const noAutoStaging = renderWyrdRelease({
     parts: ['terraform'],
     planJson: WORKER_PLAN_JSON,
     answers: {
       default_branch: 'main',
       has_release_chain_plan: true,
+      has_release_chain_infra_helpers: true,
       terraform_release_chain_gate: true,
       infra_path: 'infra',
       terraform_environments: 'staging production',
@@ -545,17 +551,35 @@ test('Review Round 1 guards: reserved plan env, service gate (#250), staging aut
     const planExec = noAutoStaging.read('.github/workflows/terraform-plan-exec.yml');
     assert.match(
       tf,
-      /begin-apply-staging:\n[\s\S]*?if: >-\n\s+\(github\.event_name == 'workflow_dispatch' && inputs\.action == 'apply'\) &&/,
+      /apply_manual_staging:\n[\s\S]*?required:\s*false\n\s+type:\s*boolean\n\s+default:\s*false/,
     );
     assert.match(
       tf,
-      /apply-staging:\n[\s\S]*?if: >-\n\s+\(github\.event_name == 'workflow_dispatch' && inputs\.action == 'apply'\) &&/,
+      /begin-apply-staging:\n[\s\S]*?if: >-\n\s+\(github\.event_name == 'workflow_dispatch' && inputs\.action == 'apply' && inputs\.apply_manual_staging == true\) &&/,
     );
-    assert.match(tf, /record-and-resume-staging:/);
-    assert.match(tf, /record-and-resume-staging:[\s\S]*?--mode=zero-diff --expected-infra-oid="\$EXPECTED_INFRA_OID"/);
-    // 4) after-apply command passes --state-container-prefix matching rendered CONTAINER_PREFIX
+    assert.match(
+      tf,
+      /apply-staging:\n[\s\S]*?if: >-\n\s+\(github\.event_name == 'workflow_dispatch' && inputs\.action == 'apply' && inputs\.apply_manual_staging == true\) &&/,
+    );
+    // Staging recorder records zero-diff and resumes stalled releases, but NEVER dispatches automated terraform.yml wakeups
+    const stagingRecIdx = tf.indexOf('  record-and-resume-staging:');
+    const prodPlanIdx = tf.indexOf('  plan-production:');
+    assert.ok(stagingRecIdx > 0 && prodPlanIdx > stagingRecIdx);
+    const stagingRecBlock = tf.slice(stagingRecIdx, prodPlanIdx);
+    assert.match(stagingRecBlock, /--mode=zero-diff --expected-infra-oid="\$EXPECTED_INFRA_OID"/);
+    assert.match(stagingRecBlock, /resume-stalled\.sh "\$ENVIRONMENT"/);
+    assert.doesNotMatch(stagingRecBlock, /workflows\/terraform\.yml\/dispatches/);
+    // Production keeps its standard trigger and recorder wakeup (scoped to production)
+    assert.match(
+      tf,
+      /begin-apply-production:\n[\s\S]*?if: >-\n\s+\(github\.event_name == 'push' \|\| \(github\.event_name == 'workflow_dispatch' && inputs\.action == 'apply'\)\) &&/,
+    );
+    const prodRecBlock = tf.slice(tf.indexOf('  record-and-resume-production:'));
+    assert.match(prodRecBlock, /workflows\/terraform\.yml\/dispatches/);
+    // 4) after-apply command passes --state-container-prefix matching rendered CONTAINER_PREFIX and documents manual staging
     const afterApply = JSON.parse(noAutoStaging.stdout).messages.join('\n');
     assert.match(afterApply, /--state-container-prefix "tfstate-manual-staging"/);
+    assert.match(afterApply, /apply_manual_staging=true/);
     assert.match(planExec, /CONTAINER_PREFIX:\s*"tfstate-manual-staging"/);
     // 5) wakeup uses infra_detect_release without --depth=1 truncation and compares release tree against default_tree
     assert.match(tf, /source \.github\/actions\/intentional-release\/infra\/common\.sh/);
@@ -566,7 +590,97 @@ test('Review Round 1 guards: reserved plan env, service gate (#250), staging aut
     noAutoStaging.cleanup();
   }
 
-  // 6) Publish-only plan (no deploy target): default terraform_release_chain_gate is false, and forcing true stops cleanly
+  // 6) Paired render with deployable Worker plan.json but release-chain infra_gate=false (no infra helpers):
+  // default terraform_release_chain_gate is false (no missing helper calls), and forcing true stops cleanly
+  const workerNoHelpersDefault = renderWyrdRelease({
+    parts: ['terraform'],
+    planJson: WORKER_PLAN_JSON,
+    answers: {
+      default_branch: 'main',
+      has_release_chain_plan: true,
+      infra_path: 'infra',
+      terraform_environments: 'staging production',
+      terraform_version: '1.17.3',
+      terraform_auto_apply_staging: true,
+      terraform_use_github_environments: true,
+      terraform_production_approval_path: 'github-environment',
+      terraform_manage_backend: true,
+      terraform_state_container_prefix: 'tfstate-worker-no-gate',
+    },
+  });
+  try {
+    runActionlint(workerNoHelpersDefault.dir);
+    const tf = workerNoHelpersDefault.read('.github/workflows/terraform.yml');
+    const applyStaging = workerNoHelpersDefault.read('.github/workflows/terraform-apply-staging.yml');
+    assert.doesNotMatch(tf, /begin-apply-/);
+    assert.doesNotMatch(tf, /record-and-resume-/);
+    assert.doesNotMatch(tf, /intentional-release\/infra/);
+    assert.doesNotMatch(applyStaging, /check-in-flight\.sh/);
+    assert.doesNotMatch(tf, /apply_manual_staging/);
+  } finally {
+    workerNoHelpersDefault.cleanup();
+  }
+
+  for (const extraAnswers of [{}, { has_release_chain_infra_helpers: false }]) {
+    const workerNoHelpersForcedGate = renderWyrdRelease({
+      parts: ['terraform'],
+      planJson: WORKER_PLAN_JSON,
+      answers: {
+        default_branch: 'main',
+        has_release_chain_plan: true,
+        ...extraAnswers,
+        terraform_release_chain_gate: true,
+        infra_path: 'infra',
+        terraform_environments: 'staging production',
+        terraform_version: '1.17.3',
+        terraform_auto_apply_staging: true,
+        terraform_use_github_environments: true,
+        terraform_production_approval_path: 'github-environment',
+        terraform_manage_backend: true,
+        terraform_state_container_prefix: 'tfstate-worker-no-gate',
+      },
+    });
+    try {
+      const resp = JSON.parse(workerNoHelpersForcedGate.stdout);
+      assert.equal(resp.status, 'ended');
+      assert.equal(resp.kind, 'stop');
+      assert.match(resp.label, /deployable release-chain plan.*infra_gate/);
+      assert.deepEqual(workerNoHelpersForcedGate.files, ['.github/intentional/plan.json']);
+    } finally {
+      workerNoHelpersForcedGate.cleanup();
+    }
+  }
+
+  // Paired render with deployable Worker plan.json AND has_release_chain_infra_helpers: true defaults gate to true
+  // and validates helper presence in the validate job
+  const workerWithHelpersDefault = renderWyrdRelease({
+    parts: ['terraform'],
+    planJson: WORKER_PLAN_JSON,
+    answers: {
+      default_branch: 'main',
+      has_release_chain_plan: true,
+      has_release_chain_infra_helpers: true,
+      infra_path: 'infra',
+      terraform_environments: 'staging production',
+      terraform_version: '1.17.3',
+      terraform_auto_apply_staging: true,
+      terraform_use_github_environments: true,
+      terraform_production_approval_path: 'github-environment',
+      terraform_manage_backend: true,
+      terraform_state_container_prefix: 'tfstate-worker-gated',
+    },
+  });
+  try {
+    runActionlint(workerWithHelpersDefault.dir);
+    const tf = workerWithHelpersDefault.read('.github/workflows/terraform.yml');
+    assert.match(tf, /Verify release-chain infrastructure gate helpers/);
+    assert.match(tf, /begin-apply-staging:/);
+    assert.match(tf, /record-and-resume-staging:/);
+  } finally {
+    workerWithHelpersDefault.cleanup();
+  }
+
+  // 7) Publish-only plan (no deploy target): default terraform_release_chain_gate is false, and forcing true stops cleanly
   const publishOnlyPlan = { targets: {}, hooks: {}, workflows: {} };
   const publishOnlyDefault = renderWyrdRelease({
     parts: ['terraform', 'docs-hooks'],
@@ -619,7 +733,7 @@ test('Review Round 1 guards: reserved plan env, service gate (#250), staging aut
     const resp = JSON.parse(publishOnlyForcedGate.stdout);
     assert.equal(resp.status, 'ended');
     assert.equal(resp.kind, 'stop');
-    assert.match(resp.label, /deploy target/);
+    assert.match(resp.label, /deployable release-chain plan.*infra_gate/);
     assert.deepEqual(publishOnlyForcedGate.files, ['.github/intentional/plan.json', '.intentional/release-model.json']);
   } finally {
     publishOnlyForcedGate.cleanup();
@@ -634,6 +748,7 @@ test('recorder wakeup preserves full first-parent history to detect landed untag
     answers: {
       default_branch: 'main',
       has_release_chain_plan: true,
+      has_release_chain_infra_helpers: true,
       terraform_release_chain_gate: true,
       infra_path: 'infra',
       terraform_environments: 'staging production',

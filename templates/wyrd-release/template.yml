@@ -68,15 +68,22 @@ interview:
         schema: https://wyrd.foo/schemas/wyrd-release/plan-data/1
         input: .github/intentional/plan.json
         when: has_release_chain_plan
+      - id: has_release_chain_infra_helpers
+        type: confirm
+        prompt: Did release-chain render .github/actions/intentional-release/infra/ (infra_gate enabled)?
+        description: >-
+          Answer Yes only when release-chain was rendered with infra_gate: true so .github/actions/intentional-release/infra/{common,begin-apply,check-in-flight,record-applied,resume-stalled}.sh exist in this repository. Defaults to false because release-chain defaults infra_gate to false even for deployable plans.
+        default: false
+        when: "has_release_chain_plan and (release_plan.deploy is defined and release_plan.deploy is mapping)"
       - id: terraform_release_chain_gate
         type: confirm
         prompt: Integrate Terraform workflows with release-chain's pre-deploy infrastructure stall gate?
         description: >-
-          Defaults to true only when .github/intentional/plan.json configures a deploy target (release-chain renders .github/actions/intentional-release/infra/ only for deployable plans). Keep false for standalone Terraform-first or publish-only repositories.
-        default: "has_release_chain_plan and (release_plan.deploy is defined and release_plan.deploy is mapping)"
+          Defaults to true only when .github/intentional/plan.json configures a deploy target AND release-chain rendered .github/actions/intentional-release/infra/ (has_release_chain_infra_helpers: true). Keep false for standalone Terraform-first, publish-only, or release-chain repositories with infra_gate disabled.
+        default: "has_release_chain_plan and (release_plan.deploy is defined and release_plan.deploy is mapping) and has_release_chain_infra_helpers"
       - flow: stop
-        label: "terraform_release_chain_gate requires a release-chain plan with a configured deploy target (release-chain only renders .github/actions/intentional-release/infra/ when plan.json has deploy). Set terraform_release_chain_gate: false for standalone or publish-only repositories."
-        when: "terraform_release_chain_gate and (not has_release_chain_plan or not (release_plan.deploy is defined and release_plan.deploy is mapping))"
+        label: "terraform_release_chain_gate requires both a deployable release-chain plan and release-chain's infrastructure helpers (.github/actions/intentional-release/infra/, rendered when release-chain has infra_gate: true). Enable infra_gate in release-chain first (and set has_release_chain_infra_helpers: true), or set terraform_release_chain_gate: false."
+        when: "terraform_release_chain_gate and (not has_release_chain_plan or not (release_plan.deploy is defined and release_plan.deploy is mapping) or not has_release_chain_infra_helpers)"
       - id: infra_path
         type: text
         prompt: Which directory holds the Terraform configuration, relative to the repository root?
@@ -281,10 +288,13 @@ messages:
     {%- else %}
     - PREVIEW ONLY (blocked by wyrd-company/intentional-release#250): The /v1/terraform-approvals* endpoints in https://release.intentional.foo are not yet deployed, so production applies via terraform-apply.yml cannot execute until #250 lands and the Intentional Release GitHub App is installed on this repository.{% if not terraform_use_github_environments %} Note that on private GitHub Free repositories without enforced branch rulesets or environment reviewers, default-branch writers are trusted not to edit .github/workflows/terraform-apply-{{ terraform_prod_env }}.yml to skip the /claim check.{% endif %}
     {%- endif %}
+    {%- if terraform_pre_prod_envs | length > 0 and not terraform_auto_apply_staging %}
+    - Pre-production Terraform applies ({{ terraform_pre_prod_envs | join(', ') }}) are manual-only: trigger Actions -> Terraform -> Run workflow with action=apply and apply_manual_staging=true (automated pushes and release wakeups never auto-apply pre-production changes).
+    {%- endif %}
     {%- if terraform_release_chain_gate %}
     - Configure release-chain with infra_gate: true, infra_path: {{ infra_path }}, and infra_workflow: terraform.yml so release-chain stalls deployments until Terraform applies and wakes deferred Terraform runs after releases end or are abandoned.
     {%- else %}
-    - Running standalone Terraform-first without release-chain helpers. Once this repository adopts release-chain with infra_gate: true, re-run toha apply gh:wyrd-company/.github#templates/wyrd-release . --update with terraform_release_chain_gate: true.
+    - Running without release-chain's infrastructure gate helpers. Once this repository adopts release-chain with infra_gate: true, re-run toha apply gh:wyrd-company/.github#templates/wyrd-release . --update with has_release_chain_infra_helpers: true and terraform_release_chain_gate: true.
     {%- endif %}
     {%- endif %}
     {%- if 'homebrew' in parts %}

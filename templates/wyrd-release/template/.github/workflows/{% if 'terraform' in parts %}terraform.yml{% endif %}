@@ -33,6 +33,13 @@ on:
         options:
           - plan
           - apply
+{%- if terraform_pre_prod_envs | length > 0 and not terraform_auto_apply_staging %}
+      apply_manual_staging:
+        description: Explicitly apply manual-only pre-production environment changes (defaults to false so automated release and recorder wakeups never apply staging)
+        required: false
+        type: boolean
+        default: false
+{%- endif %}
 
 permissions: {}
 
@@ -56,6 +63,16 @@ jobs:
           terraform -chdir={{ infra_path | tojson }} fmt -check -recursive
           terraform -chdir={{ infra_path | tojson }} init -backend=false -input=false
           terraform -chdir={{ infra_path | tojson }} validate
+{%- if terraform_release_chain_gate %}
+      - name: Verify release-chain infrastructure gate helpers
+        run: |
+          for helper in common.sh begin-apply.sh check-in-flight.sh record-applied.sh resume-stalled.sh; do
+            if [[ ! -f ".github/actions/intentional-release/infra/${helper}" ]]; then
+              echo "::error::Missing .github/actions/intentional-release/infra/${helper}; re-render release-chain with infra_gate: true or set terraform_release_chain_gate: false."
+              exit 1
+            fi
+          done
+{%- endif %}
 {%- if terraform_use_github_environments %}
 
   verify-terraform-environments:
@@ -119,7 +136,7 @@ jobs:
 {%- set is_prod = (env_name == terraform_prod_env) %}
 {%- set is_service_prod = (is_prod and effective_terraform_approval_path == 'service') %}
 {%- set auto_apply_on_push = (is_prod and effective_terraform_approval_path == 'github-environment') or ((not is_prod) and terraform_auto_apply_staging) %}
-{%- set apply_trigger = "(github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.action == 'apply'))" if auto_apply_on_push else "(github.event_name == 'workflow_dispatch' && inputs.action == 'apply')" %}
+{%- set apply_trigger = "(github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.action == 'apply'))" if auto_apply_on_push else "(github.event_name == 'workflow_dispatch' && inputs.action == 'apply' && inputs.apply_manual_staging == true)" %}
 
   plan-{{ env_name }}:
     needs: {{ plan_needs }}
@@ -353,11 +370,13 @@ jobs:
           ref: ${{ needs.plan-{% endraw %}{{ env_name }}{% raw %}.outputs.commit }}{% endraw %}
           fetch-depth: 0
           persist-credentials: false
-      - name: Record infrastructure marker, resume stalled release, and wake deferred pushes
+      - name: {{ 'Record infrastructure marker, resume stalled release, and wake deferred pushes' if auto_apply_on_push else 'Record infrastructure marker and resume stalled release' }}
         env:{% raw %}
           GH_TOKEN: ${{ github.token }}
-          COMMIT: ${{ needs.plan-{% endraw %}{{ env_name }}{% raw %}.outputs.commit }}
-          INFRA_TREE: ${{ needs.plan-{% endraw %}{{ env_name }}{% raw %}.outputs.infra-tree }}
+          COMMIT: ${{ needs.plan-{% endraw %}{{ env_name }}{% raw %}.outputs.commit }}{% endraw %}
+{%- if auto_apply_on_push %}{% raw %}
+          INFRA_TREE: ${{ needs.plan-{% endraw %}{{ env_name }}{% raw %}.outputs.infra-tree }}{% endraw %}
+{%- endif %}{% raw %}
           PLAN_EXIT_CODE: ${{ needs.plan-{% endraw %}{{ env_name }}{% raw %}.outputs.exit-code }}
           EXPECTED_INFRA_OID: ${{ needs.plan-{% endraw %}{{ env_name }}{% raw %}.outputs.expected-infra-oid }}
           LEASE_OID: ${{ needs.begin-apply-{% endraw %}{{ env_name }}{% raw %}.outputs.lease-oid }}
@@ -434,6 +453,7 @@ jobs:
 
           if grep -qx 'lease-cleared=true' "$rec_out"; then
             bash .github/actions/intentional-release/infra/resume-stalled.sh "$ENVIRONMENT"
+{%- if auto_apply_on_push %}
             # Wake contending deferred push if a newer default-branch infra tree is pending
             # and no conflicting in-flight or untagged landed release holds a different tree.
             # shellcheck source=/dev/null
@@ -462,6 +482,7 @@ jobs:
                 fi
               fi
             fi
+{%- endif %}
           fi
 
           if [[ "$OUTCOME" == "drift-aborted" ]]; then
